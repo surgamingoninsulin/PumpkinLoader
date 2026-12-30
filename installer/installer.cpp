@@ -60,11 +60,14 @@ static const float kW = 960.f, kH = 640.f;  // layout size in 96-DPI pixels
 
 // ---------------------------------------------------------------- state
 enum class State { NotFound, NotInstalled, UpToDate, Different, NeedsSteam };
-enum class Page { Main, Mods, Console };
+enum class Page { Main, Mods, Console, Edit };
 enum Id {
     NONE, B_INSTALL, B_UNINSTALL, B_MANAGE, B_FOLDER, B_EXIT, B_GITHUB, B_LOG, B_GAMEDIR, B_CLOSE, B_MIN,
     B_TAB_ON, B_TAB_OFF, B_TAB_WEB, B_WEB_REFRESH, B_F_WORKS, B_F_NEW, B_F_TYPE, B_PG_PREV, B_PG_NEXT, B_ADDMOD, B_BACK, B_OPEN_MODS, B_OPEN_OFF, B_LAUNCH, B_CONSOLE, B_SEND, B_CLEAR, B_MAX,
-    B_ROW = 1000  // B_ROW + i = REMOVE / RESTORE button of list row i
+    B_CFG_SAVE, B_CFG_REVERT, B_CFG_FOLDER,
+    B_ROW = 1000,  // B_ROW + i = REMOVE / RESTORE button of list row i
+    B_SET = 2000,  // B_SET + i = SETTINGS button of installed mod i
+    B_FILE = 3000  // B_FILE + k = settings file tab k
 };
 
 struct Button {
@@ -79,6 +82,7 @@ struct ModInfo {
     // GET MODS (GitHub) rows
     std::wstring repo, branch, loaderVer, gameVer, reason;
     std::wstring instVer;  // version installed now
+    std::vector<std::wstring> cfgFiles;  // .ini / .json settings files in the mod folder (not mod.json)
     bool compatible = false, installed = false;
 };
 
@@ -101,6 +105,14 @@ static std::wstring g_webMsg;             // shown when the GitHub list is empty
 static ModInfo g_webPick;                 // mod to install from GitHub
 static std::wstring g_addFolder;          // folder name for a downloaded mod
 static HWND g_search;                     // GET MODS search box
+// mod settings editor
+static HWND g_cfgEdit;
+static HFONT g_cfgFont;
+static HBRUSH g_roBrush;
+static ModInfo g_cfgMod;
+static int g_cfgFile = 0;
+static bool g_cfgDirty = false, g_cfgLoading = false, g_cfgLocked = false;
+static int g_cfgTick = 0;
 static HFONT g_searchFont;
 static std::wstring g_query;
 static int g_webPage = 0, g_fType = 0;    // type filter: 0 any, 1 DLL, 2 Lua, 3 content
@@ -937,8 +949,21 @@ static std::vector<ModInfo> ScanMods(const std::wstring& dir) {
     std::sort(out.begin(), out.end(), [](const ModInfo& a, const ModInfo& b) { return _wcsicmp(a.name.c_str(), b.name.c_str()) < 0; });
     return out;
 }
+static std::vector<std::wstring> ConfigFiles(const std::wstring& dir) {
+    std::vector<std::wstring> out;
+    std::error_code ec;
+    for (const auto& e : fs::directory_iterator(dir, ec)) {
+        if (!e.is_regular_file(ec)) continue;
+        std::wstring n = e.path().filename().wstring(), x = e.path().extension().wstring();
+        if (_wcsicmp(n.c_str(), L"mod.json") == 0) continue;  // the loader's own file
+        if (_wcsicmp(x.c_str(), L".ini") == 0 || _wcsicmp(x.c_str(), L".json") == 0) out.push_back(n);
+    }
+    std::sort(out.begin(), out.end(), [](const std::wstring& a, const std::wstring& b) { return _wcsicmp(a.c_str(), b.c_str()) < 0; });
+    return out;
+}
 static void Rescan() {
     g_on = IsGameDir(g_game) ? ScanMods(ModsDir()) : std::vector<ModInfo>{};
+    for (auto& m : g_on) m.cfgFiles = ConfigFiles(ModsDir() + L"\\" + m.folder);
     g_off = IsGameDir(g_game) ? ScanMods(OffDir()) : std::vector<ModInfo>{};
     std::lock_guard<std::mutex> lk(g_mu);
     if (g_webReady) {
@@ -1346,6 +1371,15 @@ static void LayoutButtons() {
         g_buttons.push_back({B_BACK, RectF(60, 598 + DY(), 120, 30), L"< Back", true});
         g_buttons.push_back({B_CLEAR, RectF(186, 598 + DY(), 120, 30), L"Clear", true});
         g_buttons.push_back({B_LOG, RectF(312, 598 + DY(), 150, 30), L"Open Log File", true});
+    } else if (g_page == Page::Edit) {
+        size_t n = g_cfgMod.cfgFiles.size();
+        float w = n ? (std::min)(220.f, (840.f - (n - 1) * 8.f) / n) : 0;
+        for (size_t k = 0; k < n; ++k)
+            g_buttons.push_back({B_FILE + (int)k, RectF(60 + k * (w + 8), 80, w, 38), g_cfgMod.cfgFiles[k], false});
+        g_buttons.push_back({B_BACK, RectF(60, 598 + DY(), 120, 30), L"< Back", true});
+        g_buttons.push_back({B_CFG_SAVE, RectF(186, 598 + DY(), 120, 30), L"Save", true});
+        g_buttons.push_back({B_CFG_REVERT, RectF(312, 598 + DY(), 120, 30), L"Undo All", true});
+        g_buttons.push_back({B_CFG_FOLDER, RectF(438, 598 + DY(), 150, 30), L"Open Folder", true});
     } else {
         g_buttons.push_back({B_TAB_ON, RectF(60, 80, 200, 38), L"INSTALLED (" + std::to_wstring(g_on.size()) + L")", false});
         g_buttons.push_back({B_TAB_OFF, RectF(268, 80, 230, 38), L"UNINSTALLED (" + std::to_wstring(g_off.size()) + L")", false});
@@ -1374,7 +1408,14 @@ static void LayoutButtons() {
             RectF row = RowRect(i);
             RectF b(row.GetRight() - 124, row.Y + (row.Height - 32) / 2, 112, 32);
             if (b.Y >= ListRect().Y + 4 && b.GetBottom() <= ListRect().GetBottom() - 4)  // only fully visible ones are clickable
+            {
                 g_buttons.push_back({B_ROW + (int)i, b, g_showOff ? L"Restore" : L"Remove", true});
+                if (!g_showOff && !mods[i].cfgFiles.empty()) {
+                    RectF sb = b;
+                    sb.Offset(-120, 0);
+                    g_buttons.push_back({B_SET + (int)i, sb, L"Settings", true});
+                }
+            }
         }
         g_buttons.push_back({B_BACK, RectF(60, 598 + DY(), 120, 30), L"< Back", true});
         g_buttons.push_back({B_OPEN_MODS, RectF(186, 598 + DY(), 170, 30), L"Open Mods Folder", true});
@@ -1397,6 +1438,8 @@ static bool Enabled(int id) {
     case B_GAMEDIR: return game;
     case B_OPEN_MODS: return game;
     case B_OPEN_OFF: return game && Exists(OffDir());
+    case B_CFG_SAVE: return !g_cfgLocked && g_cfgDirty;
+    case B_CFG_REVERT: return !g_cfgLocked && g_cfgDirty;
     case B_PG_PREV: return g_webPage > 0;
     case B_PG_NEXT: return g_webPage < WebPages() - 1;
     default: return true;
@@ -1407,7 +1450,8 @@ static void DrawButton(Graphics& g, const Button& b) {
     bool en = Enabled(b.id), hot = en && g_hover == b.id, down = hot && g_down == b.id;
     bool selectedTab = (b.id == B_TAB_ON && !g_showOff && !g_showWeb) || (b.id == B_TAB_OFF && g_showOff && !g_showWeb) ||
                        (b.id == B_TAB_WEB && g_showWeb) || (b.id == B_LAUNCH && en) || (b.id == B_F_WORKS && g_fWorks) ||
-                       (b.id == B_F_NEW && g_fNew) || (b.id == B_F_TYPE && g_fType != 0);
+                       (b.id == B_F_NEW && g_fNew) || (b.id == B_F_TYPE && g_fType != 0) ||
+                       (g_page == Page::Edit && b.id == B_FILE + g_cfgFile);
     RectF r = b.r;
     if (down) r.Offset(0, 2);
     float rad = b.mini ? 6.f : 7.f;
@@ -1425,7 +1469,8 @@ static void DrawButton(Graphics& g, const Button& b) {
     Color top = b.mini ? Color(255, 160, 104, 82) : Color(255, 250, 244, 228);
     Color bot = b.mini ? Color(255, 128, 78, 60) : Color(255, 232, 220, 192);
     if (hot) top = b.mini ? Color(255, 182, 124, 98) : Color(255, 255, 252, 240);
-    if ((b.id == B_TAB_ON || b.id == B_TAB_OFF || b.id == B_TAB_WEB || b.id == B_F_WORKS || b.id == B_F_NEW || b.id == B_F_TYPE) && !selectedTab) { top = Color(255, 214, 196, 166); bot = Color(255, 194, 174, 142); }
+    if ((b.id == B_TAB_ON || b.id == B_TAB_OFF || b.id == B_TAB_WEB || b.id == B_F_WORKS || b.id == B_F_NEW || b.id == B_F_TYPE ||
+         (g_page == Page::Edit && b.id >= B_FILE)) && !selectedTab) { top = Color(255, 214, 196, 166); bot = Color(255, 194, 174, 142); }
     if (!en) { top = Color(255, 205, 196, 180); bot = Color(255, 180, 170, 152); }
     LinearGradientBrush fill(PointF(0, r.Y), PointF(0, r.GetBottom()), top, bot);
     g.FillPath(&fill, &p);
@@ -1623,7 +1668,7 @@ static void DrawModsPage(Graphics& g) {
         g.FillPath(&rb, &rp);
         // name + small line (version, author, description)
         std::wstring name = m.name + (m.enabled ? L"" : L"  (off in mod.json)");
-        float textRight = row.GetRight() - 140;
+        float textRight = row.GetRight() - (!g_showOff && !m.cfgFiles.empty() ? 260 : 140);
         float right = textRight;
         if (m.noManifest) Badge(g, right, row.Y + 6, L"NO MOD.JSON", Color(255, 150, 150, 150));
         if (m.content) Badge(g, right, row.Y + 6, L"CONTENT", Color(255, 92, 150, 60));
@@ -1665,6 +1710,106 @@ static Color LineColor(const std::wstring& m) {
     if (!m.empty() && m[0] == L'>') return Color(255, 40, 20, 10);    // typed command
     if (has(L"loaded") || has(L"hooked") || has(L"replaced") || has(L"found ")) return Color(255, 56, 136, 40);
     return Color(255, 92, 44, 34);
+}
+
+// ---- mod settings editor: plain text of one .ini / .json file; read only while the game runs
+static RectF EditorRect() { return RectF(60, 128, 840, 360 + DY()); }
+static std::wstring CfgPath() {
+    if (g_cfgFile < 0 || g_cfgFile >= (int)g_cfgMod.cfgFiles.size()) return L"";
+    return ModsDir() + L"\\" + g_cfgMod.folder + L"\\" + g_cfgMod.cfgFiles[g_cfgFile];
+}
+static void CfgSetLocked(bool locked) {
+    g_cfgLocked = locked;
+    if (g_cfgEdit) SendMessageW(g_cfgEdit, EM_SETREADONLY, locked, 0);
+    InvalidateRect(g_hwnd, nullptr, FALSE);
+}
+static void CfgLoad() {
+    std::vector<uint8_t> raw;
+    std::string t;
+    if (ReadAll(CfgPath(), raw)) t.assign(raw.begin(), raw.end());
+    if (t.size() >= 3 && (uint8_t)t[0] == 0xEF && (uint8_t)t[1] == 0xBB && (uint8_t)t[2] == 0xBF) t.erase(0, 3);
+    std::wstring w = Utf8ToWide(t), crlf;  // the edit box wants \r\n
+    for (size_t i = 0; i < w.size(); ++i) {
+        if (w[i] == L'\n' && (i == 0 || w[i - 1] != L'\r')) crlf += L'\r';
+        crlf += w[i];
+    }
+    g_cfgLoading = true;
+    SetWindowTextW(g_cfgEdit, crlf.c_str());
+    g_cfgLoading = false;
+    g_cfgDirty = false;
+    InvalidateRect(g_hwnd, nullptr, FALSE);
+}
+static bool CfgAskDiscard() {
+    if (!g_cfgDirty) return true;
+    int a = MessageBoxW(g_hwnd, (L"Save the changes to " + g_cfgMod.cfgFiles[g_cfgFile] + L"?").c_str(), L"PumpkinLoader",
+                        MB_YESNOCANCEL | MB_ICONQUESTION);
+    if (a == IDCANCEL) return false;
+    if (a == IDYES) {
+        extern bool CfgSave();
+        return CfgSave();
+    }
+    return true;
+}
+bool CfgSave() {
+    if (GameRunning()) {
+        CfgSetLocked(true);
+        SetStatus(L"Pumpkin Days is running: settings can only be changed while the game is closed.");
+        return false;
+    }
+    int len = GetWindowTextLengthW(g_cfgEdit);
+    std::wstring w(len + 1, L'\0');
+    GetWindowTextW(g_cfgEdit, w.data(), len + 1);
+    w.resize(len);
+    std::wstring lf;  // back to the file's \n
+    for (wchar_t c : w) if (c != L'\r') lf += c;
+    std::string text = WideToUtf8(lf);
+    const std::wstring& name = g_cfgMod.cfgFiles[g_cfgFile];
+    if (name.size() > 5 && _wcsicmp(name.c_str() + name.size() - 5, L".json") == 0) {
+        try {
+            (void)nlohmann::json::parse(text, nullptr, true, true);  // comments allowed, like the loader reads it
+        } catch (const std::exception& e) {
+            MessageBoxW(g_hwnd, (name + L" is not valid JSON, so it was not saved:\n\n" + Utf8ToWide(e.what()) +
+                                 L"\n\nCheck commas, quotes and brackets near that spot.").c_str(),
+                        L"PumpkinLoader", MB_OK | MB_ICONWARNING);
+            return false;
+        }
+    }
+    std::wstring path = CfgPath();
+    CopyFileW(path.c_str(), (path + L".bak").c_str(), FALSE);  // the version before this save
+    std::ofstream o(path, std::ios::binary | std::ios::trunc);
+    o.write(text.data(), (std::streamsize)text.size());
+    if (!o) {
+        SetStatus(L"Could not save " + name + L".");
+        return false;
+    }
+    g_cfgDirty = false;
+    SetStatus(L"Saved " + name + L" (the old one is " + name + L".bak). It is used the next time the game starts.");
+    return true;
+}
+static void OpenSettings(const ModInfo& m) {
+    g_cfgMod = m;
+    g_cfgFile = 0;
+    extern void GoPageEdit();
+    GoPageEdit();
+}
+static void DrawEditPage(Graphics& g) {
+    Text(g, g_cfgMod.name + L" SETTINGS", g_family, 40.f, RectF(0, 14, kW, 58), Color(255, 255, 246, 226), Color(255, 92, 44, 34), 6.f);
+    RectF r = EditorRect();
+    Panel(g, r, 12.f);
+    RectF in = r;
+    in.Inflate(-8, -8);
+    GraphicsPath p;
+    RoundRect(p, in, 8);
+    SolidBrush f(g_cfgLocked ? Color(255, 236, 226, 212) : Color(255, 255, 250, 238));
+    g.FillPath(&f, &p);
+    std::wstring info = g_cfgLocked ? L"Pumpkin Days is running: read only. Close the game to change these settings."
+                                    : g_cfgDirty ? L"Changed - press Save. Changes are used the next time the game starts."
+                                                 : L"Edit the values, then press Save. The game must be closed.";
+    Text(g, info, g_uiFamily.get(), 13.f, RectF(60, 491 + DY(), 840, 20),
+         g_cfgLocked ? Color(255, 255, 214, 200) : Color(255, 255, 246, 226), Color(170, 70, 35, 20), 2.5f,
+         StringAlignmentCenter, FontStyleBold);
+    Text(g, L"Mods\\" + g_cfgMod.folder + L"\\" + (g_cfgMod.cfgFiles.empty() ? L"" : g_cfgMod.cfgFiles[g_cfgFile]),
+         g_uiFamily.get(), 12.f, RectF(60, 510 + DY(), 840, 20), Color(255, 255, 246, 226), Color(170, 70, 35, 20), 2.5f);
 }
 
 static void DrawConsolePage(Graphics& g) {
@@ -1821,6 +1966,8 @@ static void Paint(HDC hdc) {
              Color(255, 92, 44, 34), 5.f);
     } else if (g_page == Page::Mods) {
         DrawModsPage(g);
+    } else if (g_page == Page::Edit) {
+        DrawEditPage(g);
     } else {
         DrawConsolePage(g);
     }
@@ -1898,6 +2045,18 @@ static void Relayout() {
             if (old) DeleteObject(old);
         }
     }
+    if (g_cfgEdit) {
+        RectF r = EditorRect();
+        MoveWindow(g_cfgEdit, (int)std::lround((r.X + 16 + g_ox) * s), (int)std::lround((r.Y + 14) * s),
+                   (int)std::lround((r.Width - 26) * s), (int)std::lround((r.Height - 26) * s), TRUE);
+        if (fontChange) {
+            HFONT old = g_cfgFont;
+            g_cfgFont = CreateFontW(-(int)std::lround(15 * s), 0, 0, 0, FW_NORMAL, 0, 0, 0, DEFAULT_CHARSET, 0, 0,
+                                    CLEARTYPE_QUALITY, 0, L"Consolas");
+            SendMessageW(g_cfgEdit, WM_SETFONT, (WPARAM)g_cfgFont, TRUE);
+            if (old) DeleteObject(old);
+        }
+    }
     if (g_search) {
         RectF r = SearchRect();
         MoveWindow(g_search, (int)std::lround((r.X + 30 + g_ox) * s), (int)std::lround((r.Y + 8) * s),
@@ -1924,7 +2083,15 @@ static void GoPage(Page p) {
     g_scroll = 0;
     g_hover = g_down = NONE;
     ShowWindow(g_edit, p == Page::Console ? SW_SHOW : SW_HIDE);
+    ShowWindow(g_cfgEdit, p == Page::Edit ? SW_SHOW : SW_HIDE);
     UpdateSearchBox();
+    if (p == Page::Edit) {
+        CfgLoad();
+        CfgSetLocked(GameRunning());
+        SetFocus(g_cfgEdit);
+        SetStatus(g_cfgLocked ? L"Pumpkin Days is running, so the settings are read only." : L"Settings of " + g_cfgMod.name + L".");
+        return;
+    }
     if (p == Page::Console) {
         g_follow = true;
         SetFocus(g_edit);
@@ -1938,8 +2105,24 @@ static void GoPage(Page p) {
         DescribeState();
     }
 }
+void GoPageEdit() { GoPage(Page::Edit); }
 static void Click(int id) {
     if (!Enabled(id)) return;
+    if (id >= B_FILE) {
+        int k = id - B_FILE;
+        if (k != g_cfgFile && k < (int)g_cfgMod.cfgFiles.size() && CfgAskDiscard()) {
+            g_cfgFile = k;
+            CfgLoad();
+        }
+        InvalidateRect(g_hwnd, nullptr, FALSE);
+        return;
+    }
+    if (id >= B_SET) {
+        size_t i = (size_t)(id - B_SET);
+        if (i < g_on.size()) OpenSettings(g_on[i]);
+        InvalidateRect(g_hwnd, nullptr, FALSE);
+        return;
+    }
     if (id >= B_ROW) {
         size_t i = (size_t)(id - B_ROW);
         auto& mods = ShownMods();
@@ -1995,7 +2178,14 @@ static void Click(int id) {
         g_lines.clear();
         break;
     }
-    case B_BACK: GoPage(Page::Main); break;
+    case B_BACK:
+        if (g_page == Page::Edit) {
+            if (CfgAskDiscard()) GoPage(Page::Mods);
+        } else GoPage(Page::Main);
+        break;
+    case B_CFG_SAVE: CfgSave(); break;
+    case B_CFG_REVERT: CfgLoad(); SetStatus(L"Changes undone."); break;
+    case B_CFG_FOLDER: Open(ModsDir() + L"\\" + g_cfgMod.folder); break;
     case B_TAB_ON: g_showOff = false; g_showWeb = false; g_scroll = 0; UpdateSearchBox(); break;
     case B_TAB_OFF: g_showOff = true; g_showWeb = false; g_scroll = 0; UpdateSearchBox(); break;
     case B_TAB_WEB:
@@ -2138,6 +2328,10 @@ static LRESULT CALLBACK WndProc(HWND h, UINT m, WPARAM wp, LPARAM lp) {
         return 0;
     }
     case WM_COMMAND:
+        if ((HWND)lp == g_cfgEdit && HIWORD(wp) == EN_CHANGE) {
+            if (!g_cfgLoading && !g_cfgDirty) { g_cfgDirty = true; InvalidateRect(h, nullptr, FALSE); }
+            return 0;
+        }
         if ((HWND)lp == g_search && HIWORD(wp) == EN_CHANGE) {
             wchar_t buf[256] = L"";
             GetWindowTextW(g_search, buf, 256);
@@ -2147,18 +2341,33 @@ static LRESULT CALLBACK WndProc(HWND h, UINT m, WPARAM wp, LPARAM lp) {
             return 0;
         }
         break;
+    case WM_CTLCOLORSTATIC:  // read-only edit box
+        if ((HWND)lp == g_cfgEdit) {
+            SetBkColor((HDC)wp, RGB(236, 226, 212));
+            SetTextColor((HDC)wp, RGB(120, 90, 70));
+            return (LRESULT)g_roBrush;
+        }
+        break;
     case WM_CTLCOLOREDIT:
         SetBkColor((HDC)wp, RGB(255, 250, 238));
         SetTextColor((HDC)wp, RGB(92, 44, 34));
         return (LRESULT)g_editBrush;
     case WM_KEYDOWN:
         if (wp == VK_ESCAPE) {
-            if (g_page != Page::Main) { GoPage(Page::Main); InvalidateRect(h, nullptr, FALSE); }
+            if (g_page == Page::Edit) { if (CfgAskDiscard()) GoPage(Page::Mods); InvalidateRect(h, nullptr, FALSE); }
+            else if (g_page != Page::Main) { GoPage(Page::Main); InvalidateRect(h, nullptr, FALSE); }
             else PostMessageW(h, WM_CLOSE, 0, 0);
         }
         return 0;
     case WM_TIMER:
         if (wp == 2) { DestroyWindow(h); return 0; }  // game closed (shell mode)
+        if (g_page == Page::Edit && ++g_cfgTick % 8 == 0) {  // game started / closed -> lock / unlock the editor
+            bool run = GameRunning();
+            if (run != g_cfgLocked) {
+                CfgSetLocked(run);
+                SetStatus(run ? L"Pumpkin Days started: the settings are read only now." : L"Pumpkin Days is closed: you can change the settings.");
+            }
+        }
         if (g_busy) InvalidateRect(h, nullptr, FALSE);
         return 0;
     case WM_APP_GAMEEXIT:
@@ -2218,6 +2427,8 @@ static int TestVdf(int argc, LPWSTR* argv) {
 static void Cleanup(ULONG_PTR token) {
     DeleteObject(g_editFont);
     if (g_searchFont) DeleteObject(g_searchFont);
+    if (g_cfgFont) DeleteObject(g_cfgFont);
+    if (g_roBrush) DeleteObject(g_roBrush);
     DeleteObject(g_editBrush);
     g_wood.reset();
     g_logo.reset();
@@ -2284,6 +2495,10 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int show) {
     g_editProc = (WNDPROC)SetWindowLongPtrW(g_edit, GWLP_WNDPROC, (LONG_PTR)EditProc);
     g_search = CreateWindowExW(0, L"EDIT", L"", WS_CHILD | ES_AUTOHSCROLL, 0, 0, 10, 10, g_hwnd, nullptr, inst, nullptr);
     SendMessageW(g_search, EM_SETCUEBANNER, TRUE, (LPARAM)L"Search mods...");
+    g_roBrush = CreateSolidBrush(RGB(236, 226, 212));
+    g_cfgEdit = CreateWindowExW(0, L"EDIT", L"", WS_CHILD | WS_VSCROLL | WS_HSCROLL | ES_MULTILINE | ES_AUTOVSCROLL | ES_AUTOHSCROLL |
+                                ES_WANTRETURN | ES_NOHIDESEL, 0, 0, 10, 10, g_hwnd, nullptr, inst, nullptr);
+    SendMessageW(g_cfgEdit, EM_SETLIMITTEXT, 4 * 1024 * 1024, 0);
     std::thread(PipeThread).detach();
 
     // Started by Steam with %command%? Then start the game with the loader and show its console.
