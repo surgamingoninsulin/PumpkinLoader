@@ -48,7 +48,7 @@ namespace fs = std::filesystem;
 
 // ---------------------------------------------------------------- settings
 // "owner/repo" of the GitHub project, e.g. L"someone/PumpkinLoader". Empty = not hosted yet.
-static const wchar_t* kGitHubRepo = L"";
+static const wchar_t* kGitHubRepo = L"surgamingoninsulin/PumpkinLoader";
 // GET MODS: GitHub repositories with this topic are listed as PumpkinLoader mods. Each needs a
 // mod.json at its root; "LoaderVersion" (lowest PumpkinLoader it works with) and "GameVersion"
 // decide green (works with this setup) or red.
