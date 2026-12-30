@@ -1,0 +1,16 @@
+PumpkinLoader uses these open-source parts. Thanks to their authors.
+
+MinHook            Copyright (C) 2009-2017 Tsuda Kageyu          BSD 2-Clause License
+                   https://github.com/TsudaKageyu/minhook
+Lua 5.4            Copyright (C) 1994-2024 Lua.org, PUC-Rio      MIT License
+                   https://www.lua.org
+sol2               Copyright (c) 2013-2022 Rapptz, ThePhD and contributors   MIT License
+                   https://github.com/ThePhD/sol2
+nlohmann/json      Copyright (c) 2013-2022 Niels Lohmann         MIT License
+                   https://github.com/nlohmann/json
+stb_image, stb_vorbis   Sean Barrett                             Public domain (or MIT, your choice)
+                   https://github.com/nothings/stb
+Lilita One font (installer only)   Copyright (c) 2011 Juan Montoreano   SIL Open Font License 1.1
+                   https://fonts.google.com/specimen/Lilita+One
+
+The full license texts are in the PumpkinLoader source repository (third_party folder).

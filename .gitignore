@@ -1,0 +1,8 @@
+build/
+*.user
+.vs/
+installer/art/
+/dist/
+
+# mods live in their own place, not in the loader repo
+examples/

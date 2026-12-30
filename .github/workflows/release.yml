@@ -1,0 +1,68 @@
+# Builds PumpkinLoader.exe on GitHub and publishes it as a release:
+#   PumpkinLoader-<loader version>-<game version>.exe   e.g. PumpkinLoader-0.7.3-1.0.6.exe
+#
+# Start it by pushing a tag that matches the VERSION file:   git tag v0.7.3   then   git push origin v0.7.3
+# or by hand: Actions tab > Release > Run workflow.
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: write   # needed to create the release
+
+env:
+  GAME_VERSION: "1.0.6"   # Pumpkin Days version the loader is made for
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Read loader version
+        id: ver
+        shell: pwsh
+        run: |
+          $v = (Get-Content VERSION -TotalCount 1).Trim()
+          if ("${{ github.ref_type }}" -eq "tag" -and "${{ github.ref_name }}" -ne "v$v") {
+            throw "Tag ${{ github.ref_name }} does not match VERSION ($v). Tag it v$v."
+          }
+          "version=$v" >> $env:GITHUB_OUTPUT
+
+      - name: Set up MSVC
+        uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: x64
+
+      - name: Build
+        shell: cmd
+        run: |
+          cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release || exit /b 1
+          cmake --build build || exit /b 1
+
+      - name: Name the exe
+        id: out
+        shell: pwsh
+        run: |
+          $name = "PumpkinLoader-${{ steps.ver.outputs.version }}-$env:GAME_VERSION.exe"
+          New-Item -ItemType Directory -Force release | Out-Null
+          Copy-Item build/app/PumpkinLoader.exe "release/$name"
+          "name=$name" >> $env:GITHUB_OUTPUT
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ steps.out.outputs.name }}
+          path: release/${{ steps.out.outputs.name }}
+
+      - name: Publish release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: v${{ steps.ver.outputs.version }}
+          name: PumpkinLoader ${{ steps.ver.outputs.version }} (Pumpkin Days ${{ env.GAME_VERSION }})
+          files: release/${{ steps.out.outputs.name }}
+          body: |
+            PumpkinLoader ${{ steps.ver.outputs.version }} for Pumpkin Days ${{ env.GAME_VERSION }}.
+            Download ${{ steps.out.outputs.name }}, run it, and press INSTALL.
