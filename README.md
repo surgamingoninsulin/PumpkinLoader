@@ -1,0 +1,123 @@
+# PumpkinLoader
+
+A mod loader for **Pumpkin Days** (Pumpkin Online on Steam, game version 1.0.6).
+Mods can be written in **C++** (DLL) or **Lua**, or be plain **content mods** (JSON + files).
+
+Fan-made. Not made by or affiliated with the Pumpkin Days developers.
+
+## Install (players)
+
+1. Download the latest zip from [Releases](../../releases) and unpack it.
+2. Close Pumpkin Days, run `PumpkinLoader.exe` and press **INSTALL**.
+   It finds the game through Steam and sets the Steam launch option for you.
+3. Press Play in Steam as usual. The game now starts with mods.
+
+`PumpkinLoader.exe` also has:
+
+| Button | What it does |
+|---|---|
+| **LAUNCH GAME** | Starts Steam if needed, then Pumpkin Days |
+| **GET MODS** | Lists mods from GitHub and installs them with one click |
+| **MANAGE MODS** | Add a mod (.zip or its `mod.json`), remove it or restore it |
+| **CONSOLE** | The loader's log and console commands (type `help`) while the game runs |
+| **UNINSTALL** | Removes the loader and clears the Steam launch option |
+
+Mods go in `<game>\PumpkinOnline\Binaries\Win64\PumpkinLoader\Mods\`, with one folder per mod.
+Add `-nomods` after `%command%` in the launch options to start the plain game.
+
+## Mods
+
+| Mod | What it does |
+|---|---|
+| [PumpkinCamera](https://github.com/surgamingoninsulin/PumpkinCamera) | First-person camera (V) |
+| [PumpkinCheats](https://github.com/surgamingoninsulin/PumpkinCheats) | God mode, fly, noclip, speed |
+| [PumpkinSkills](https://github.com/surgamingoninsulin/PumpkinSkills) | Skill tree: earn XP, unlock crops and recipes |
+| [PumpkinSteps](https://github.com/surgamingoninsulin/PumpkinSteps) | Footstep sounds that match the ground |
+
+[See every mod with the `pumpkinloader-mod` topic →](https://github.com/topics/pumpkinloader-mod)
+
+---
+
+## For mod makers: getting your mod into GET MODS
+
+**GET MODS** searches GitHub for repositories with the topic **`pumpkinloader-mod`**.
+Without that topic, your mod will not show up in PumpkinLoader.
+
+### 1. Add the topic `pumpkinloader-mod` (required)
+
+On GitHub, open your mod's repository:
+
+1. On the repository's main page, find the **About** box on the right.
+2. Click the **⚙️ gear icon** next to **About**.
+3. In the **Topics** field, type `pumpkinloader-mod` exactly as written: lowercase, with a dash.
+4. Click **Save changes**.
+
+Or from the command line, with the [GitHub CLI](https://cli.github.com/):
+
+```bash
+gh repo edit <owner>/<repo> --add-topic pumpkinloader-mod
+```
+
+### 2. Make the repository public
+
+GitHub search only finds public repositories.
+
+### 3. Put a `mod.json` at the repository root
+
+PumpkinLoader reads `mod.json` from the root of your **default branch**. If it isn't there, your mod shows up red as *"no mod.json in the repository"*.
+
+```json
+{
+  "Name": "MyMod",
+  "Version": "1.0.0",
+  "LoaderVersion": "0.7.0",
+  "GameVersion": "1.0.6",
+  "Author": "YourName",
+  "Description": "One line about what the mod does.",
+  "Dll": "MyMod.dll",
+  "Enabled": true
+}
+```
+
+| Field | Needed | Meaning |
+|---|---|---|
+| `Name` | yes | Name shown in the mod list |
+| `Version` | yes | Your mod's version |
+| `LoaderVersion` | **yes** | Lowest PumpkinLoader version the mod works with. If it's missing, the mod shows up red. |
+| `GameVersion` | recommended | Pumpkin Days version the mod is made for (`1.0.6`) |
+| `Author`, `Description` | recommended | Shown in GET MODS. If they are missing, the GitHub owner and repository description are used. |
+| `Dll` | C++ mods | The mod's DLL file |
+| `Lua` | Lua mods | The Lua entry file, e.g. `main.lua` |
+| `Enabled` | no | `false` = installed but not loaded (default `true`) |
+
+A mod shows up **green** when `LoaderVersion` is not newer than the player's PumpkinLoader and `GameVersion` matches the game. Otherwise it shows up red, with the reason.
+
+### 4. Publish a release with a .zip (strongly recommended)
+
+When a player installs your mod, PumpkinLoader downloads the first `.zip` asset of your **latest release**.
+If there is no release, it downloads the source of the repository instead. That doesn't work for C++ mods, because the source has no built DLL.
+
+Put the mod's files at the root of the zip (`MyMod.dll`, `mod.json`, config files), not inside a subfolder.
+The mods above use a GitHub Actions workflow (`.github/workflows/release.yml`) that builds the zip and publishes a release whenever `Version` in `mod.json` changes. Copy one of those workflows to start.
+
+### Checklist
+
+- [ ] Topic `pumpkinloader-mod` added
+- [ ] Repository is public
+- [ ] `mod.json` at the root of the default branch, with `LoaderVersion`
+- [ ] Release with a `.zip` holding the mod's files at its root
+
+Only install mods you trust: a C++ mod runs as native code inside the game.
+
+---
+
+## Building PumpkinLoader
+
+You need Windows, Visual Studio (MSVC x64), CMake and Ninja. `build.bat` expects Visual Studio in its default folder; change the `VS` path at the top of the file if yours is somewhere else.
+
+```bat
+build.bat     :: builds the loader, the Lua module and PumpkinLoader.exe into build\
+package.bat   :: makes dist\PumpkinLoader-<version>.zip
+```
+
+The C++ mod API is in [`include/PumpkinLoader/`](include/PumpkinLoader/). The four mods above are working examples to start from.
