@@ -4,15 +4,14 @@
 //   <game>\PumpkinOnline\Binaries\Win64\PumpkinLoader\PumpkinLoader.dll   (core)
 //   <game>\PumpkinOnline\Binaries\Win64\PumpkinLoader\PumpkinLoader.Lua.dll
 //   <game>\PumpkinOnline\Binaries\Win64\PumpkinLoader\Mods\               (mods PumpkinLoader loads)
-//   <game>\PumpkinOnline\Binaries\Win64\PumpkinLoader\Mods_Uninstalled\   (removed mods, NOT loaded)
 // INSTALL also sets Pumpkin Days' Steam launch option to  "<...>\PumpkinLoader.exe" %command%,
 // so pressing Play in Steam starts this program, which starts the game with PumpkinLoader.dll
 // loaded and shows its log on the CONSOLE page (pipes \\.\pipe\PumpkinLoader.log / .cmd).
 // LAUNCH GAME starts Steam if needed, then the game through Steam.
-// MANAGE MODS lists the mods, adds new ones (.zip or a folder with mod.json) and moves
-// removed mods to Mods_Uninstalled instead of deleting them (RESTORE brings them back).
-// The loader files are built into this exe. Later it will first try the latest GitHub
-// release (kGitHubRepo below, still empty).
+// MANAGE MODS lists the mods, adds new ones (.zip or a folder with mod.json), moves removed mods
+// to the Windows Recycle Bin and edits a mod's .ini / .json settings in a form (settings_form.cpp).
+// INSTALL / REINSTALL / UPDATE first downloads the latest GitHub release (kGitHubRepo) and installs
+// the files inside it. Offline, or with Shift held, it installs the files built into this exe.
 #include <windows.h>
 #include <objidl.h>
 #include <shlwapi.h>
@@ -41,6 +40,7 @@ namespace Gdiplus { using std::min; using std::max; }  // gdiplus.h needs min/ma
 
 #include "nlohmann/json.hpp"
 #include "installer_config.h"
+#include "settings_form.h"
 #include "resource_ids.h"
 
 using namespace Gdiplus;
@@ -63,9 +63,9 @@ enum class State { NotFound, NotInstalled, UpToDate, Different, NeedsSteam };
 enum class Page { Main, Mods, Console, Edit };
 enum Id {
     NONE, B_INSTALL, B_UNINSTALL, B_MANAGE, B_FOLDER, B_EXIT, B_GITHUB, B_LOG, B_GAMEDIR, B_CLOSE, B_MIN,
-    B_TAB_ON, B_TAB_OFF, B_TAB_WEB, B_WEB_REFRESH, B_F_WORKS, B_F_NEW, B_F_TYPE, B_PG_PREV, B_PG_NEXT, B_ADDMOD, B_BACK, B_OPEN_MODS, B_OPEN_OFF, B_LAUNCH, B_CONSOLE, B_SEND, B_CLEAR, B_MAX,
-    B_CFG_SAVE, B_CFG_REVERT, B_CFG_FOLDER,
-    B_ROW = 1000,  // B_ROW + i = REMOVE / RESTORE button of list row i
+    B_TAB_ON, B_TAB_WEB, B_WEB_REFRESH, B_F_WORKS, B_F_NEW, B_F_TYPE, B_PG_PREV, B_PG_NEXT, B_ADDMOD, B_BACK, B_OPEN_MODS, B_LAUNCH, B_CONSOLE, B_SEND, B_CLEAR, B_MAX,
+    B_CFG_SAVE, B_CFG_REVERT, B_CFG_FOLDER, B_CFG_TEXT,
+    B_ROW = 1000,  // B_ROW + i = REMOVE button of list row i (GET MODS: INSTALL button of mod i)
     B_SET = 2000,  // B_SET + i = SETTINGS button of installed mod i
     B_FILE = 3000  // B_FILE + k = settings file tab k
 };
@@ -96,8 +96,7 @@ static std::wstring g_status;
 static std::atomic<bool> g_busy{false}, g_rescan{false};
 static int g_hover = NONE, g_down = NONE;
 static std::vector<Button> g_buttons;
-static std::vector<ModInfo> g_on, g_off;  // installed / uninstalled mods
-static bool g_showOff = false;            // UNINSTALLED tab selected
+static std::vector<ModInfo> g_on;         // installed mods
 static bool g_showWeb = false;            // GET MODS tab selected
 static std::vector<ModInfo> g_web, g_webPending;  // GitHub mods (pending: filled by the worker)
 static bool g_webReady = false, g_webFetched = false;
@@ -105,13 +104,11 @@ static std::wstring g_webMsg;             // shown when the GitHub list is empty
 static ModInfo g_webPick;                 // mod to install from GitHub
 static std::wstring g_addFolder;          // folder name for a downloaded mod
 static HWND g_search;                     // GET MODS search box
-// mod settings editor
-static HWND g_cfgEdit;
-static HFONT g_cfgFont;
-static HBRUSH g_roBrush;
+// mod settings page (a form of checkboxes, key pickers and fields: settings_form.cpp)
+static SettingsForm g_form;
 static ModInfo g_cfgMod;
 static int g_cfgFile = 0;
-static bool g_cfgDirty = false, g_cfgLoading = false, g_cfgLocked = false;
+static bool g_cfgDirty = false, g_cfgLocked = false;
 static int g_cfgTick = 0;
 static HFONT g_searchFont;
 static std::wstring g_query;
@@ -167,7 +164,6 @@ static bool Exists(const std::wstring& p) { return GetFileAttributesW(p.c_str())
 static std::wstring Bin() { return g_game + L"\\PumpkinOnline\\Binaries\\Win64"; }
 static std::wstring LoaderDir() { return Bin() + L"\\PumpkinLoader"; }
 static std::wstring ModsDir() { return LoaderDir() + L"\\Mods"; }
-static std::wstring OffDir() { return LoaderDir() + L"\\Mods_Uninstalled"; }
 static bool IsGameDir(const std::wstring& d) {
     return !d.empty() && Exists(d + L"\\PumpkinOnline\\Binaries\\Win64\\" + kGameExe);
 }
@@ -215,13 +211,14 @@ static bool ReadAll(const std::wstring& path, std::vector<uint8_t>& out) {
     CloseHandle(h);
     return ok;
 }
-static bool Resource(int id, const uint8_t*& data, DWORD& size) {
-    HRSRC r = FindResourceW(nullptr, MAKEINTRESOURCEW(id), RT_RCDATA);
+// A file built into this exe (mod = nullptr) or into a downloaded PumpkinLoader.exe.
+static bool Resource(int id, const uint8_t*& data, DWORD& size, HMODULE mod = nullptr) {
+    HRSRC r = FindResourceW(mod, MAKEINTRESOURCEW(id), RT_RCDATA);
     if (!r) return false;
-    HGLOBAL g = LoadResource(nullptr, r);
+    HGLOBAL g = LoadResource(mod, r);
     if (!g) return false;
     data = static_cast<const uint8_t*>(LockResource(g));
-    size = SizeofResource(nullptr, r);
+    size = SizeofResource(mod, r);
     return data && size;
 }
 static std::wstring Stamp() {
@@ -231,12 +228,19 @@ static std::wstring Stamp() {
     swprintf_s(b, L"%04u-%02u-%02u_%02u%02u%02u", t.wYear, t.wMonth, t.wDay, t.wHour, t.wMinute, t.wSecond);
     return b;
 }
-// "<dir>\<name>", or "<dir>\<name> (2)", (3)... if that already exists
-static std::wstring FreeName(const std::wstring& dir, const std::wstring& name) {
-    std::wstring p = dir + L"\\" + name;
-    for (int i = 2; Exists(p); ++i) p = dir + L"\\" + name + L" (" + std::to_wstring(i) + L")";
-    return p;
+// Moves a file or folder to the Windows Recycle Bin (the player can restore it from there).
+static bool ToRecycleBin(const std::wstring& path) {
+    std::wstring from = path;
+    from.push_back(L'\0');  // the list ends with two zeros
+    SHFILEOPSTRUCTW op{};
+    op.wFunc = FO_DELETE;
+    op.pFrom = from.c_str();
+    op.fFlags = FOF_ALLOWUNDO | FOF_NOCONFIRMATION | FOF_SILENT | FOF_NOERRORUI;
+    return SHFileOperationW(&op) == 0 && !op.fAnyOperationsAborted && !Exists(path);
 }
+
+static bool HttpGet(const std::wstring& url, std::string& out, DWORD* statusOut = nullptr, size_t maxBytes = 64u << 20);
+static int VerCmp(const std::wstring& a, const std::wstring& b);
 
 // ---------------------------------------------------------------- finding the game through Steam
 static std::wstring RegStr(HKEY root, const wchar_t* key, const wchar_t* val) {
@@ -554,13 +558,34 @@ static bool SetSteamOption(bool install) {
     return ok;
 }
 
+// "0.7.3" from a program's version info, or "" if it has none.
+static std::wstring FileVersion(const std::wstring& path) {
+    DWORD h = 0, n = GetFileVersionInfoSizeW(path.c_str(), &h);
+    if (!n) return L"";
+    std::vector<uint8_t> b(n);
+    VS_FIXEDFILEINFO* fi = nullptr;
+    UINT len = 0;
+    if (!GetFileVersionInfoW(path.c_str(), 0, n, b.data()) || !VerQueryValueW(b.data(), L"\\", (void**)&fi, &len) || !fi) return L"";
+    return std::to_wstring(HIWORD(fi->dwFileVersionMS)) + L"." + std::to_wstring(LOWORD(fi->dwFileVersionMS)) + L"." +
+           std::to_wstring(HIWORD(fi->dwFileVersionLS));
+}
+static std::wstring g_installedVer;  // version of the installed PumpkinLoader.exe
 static State Detect() {
     if (!IsGameDir(g_game)) return State::NotFound;
     g_launchSet = LaunchOptionSet();
     bool any = Exists(ExePath()) || Exists(Bin() + L"\\" + kFiles[0].rel) || OldProxyPresent();
     if (!any) return State::NotInstalled;
-    bool same = SameAsSelf(ExePath()) && !OldProxyPresent();
-    for (auto& p : kFiles) same = same && SameAsResource(Bin() + L"\\" + p.rel, p.id);
+    bool complete = Exists(ExePath()) && !OldProxyPresent();
+    for (auto& p : kFiles) complete = complete && Exists(Bin() + L"\\" + p.rel);
+    if (!complete) return State::Different;
+    g_installedVer = FileVersion(ExePath());
+    bool same;
+    if (!g_installedVer.empty()) {
+        same = VerCmp(g_installedVer, PL_VERSION_W) >= 0;  // this version, or a newer one from GitHub
+    } else {  // no version info (very old): compare the files
+        same = SameAsSelf(ExePath());
+        for (auto& p : kFiles) same = same && SameAsResource(Bin() + L"\\" + p.rel, p.id);
+    }
     if (!same) return State::Different;
     return g_launchSet ? State::UpToDate : State::NeedsSteam;
 }
@@ -601,29 +626,96 @@ static bool WriteFileSafe(const std::wstring& path, const uint8_t* d, DWORD n, s
     return true;
 }
 
-// Placeholder for the future GitHub update: download the latest release's files.
-// Returns false while kGitHubRepo is empty, so the files built into this exe are used.
-static bool FetchLatestFromGitHub() {
-    if (!kGitHubRepo[0]) return false;
-    // TODO when hosted: GET https://api.github.com/repos/<kGitHubRepo>/releases/latest (WinHTTP),
-    // download the release zip, check it and use its files instead of the built-in ones.
-    return false;
+// ---- latest release from GitHub
+// A release has one asset, PumpkinLoader-<version>-<game version>.exe. That exe carries the loader
+// files as resources, so they are read straight out of it (loaded as data, never run).
+struct Release {
+    std::wstring version, file;  // file = the downloaded exe in %TEMP%
+    std::vector<uint8_t> exe;
+    HMODULE mod = nullptr;
+    ~Release() {
+        if (mod) FreeLibrary(mod);
+        if (!file.empty()) DeleteFileW(file.c_str());
+    }
+};
+static bool FetchLatestFromGitHub(Release& rel, std::wstring& why) {
+    if (!kGitHubRepo[0]) { why = L"no GitHub project set"; return false; }
+    std::string body;
+    DWORD st = 0;
+    if (!HttpGet(std::wstring(L"https://api.github.com/repos/") + kGitHubRepo + L"/releases/latest", body, &st)) {
+        why = st == 404 ? L"there is no release on GitHub yet" : st == 403 ? L"GitHub is busy, try again in a minute"
+                                                                           : L"GitHub could not be reached";
+        return false;
+    }
+    nlohmann::json j = nlohmann::json::parse(body, nullptr, false);
+    if (!j.is_object()) { why = L"GitHub sent an answer PumpkinLoader does not understand"; return false; }
+    std::wstring ver = Utf8ToWide(j.value("tag_name", ""));
+    if (!ver.empty() && (ver[0] == L'v' || ver[0] == L'V')) ver.erase(0, 1);
+    std::wstring url;
+    if (j.contains("assets") && j["assets"].is_array())
+        for (const auto& a : j["assets"]) {
+            std::string n = LowerA(a.value("name", ""));
+            if (n.rfind("pumpkinloader", 0) == 0 && n.size() > 4 && n.compare(n.size() - 4, 4, ".exe") == 0) {
+                url = Utf8ToWide(a.value("browser_download_url", ""));
+                break;
+            }
+        }
+    if (ver.empty() || url.empty()) { why = L"the latest release has no PumpkinLoader .exe"; return false; }
+    if (VerCmp(ver, PL_VERSION_W) < 0) { why = L"this program is newer than the latest release (" + ver + L")"; return false; }
+    SetStatus(L"Downloading PumpkinLoader " + ver + L" from GitHub...");
+    std::string data;
+    if (!HttpGet(url, data)) { why = L"the download failed"; return false; }
+    if (data.size() < 4096 || data[0] != 'M' || data[1] != 'Z') { why = L"the download is not a Windows program"; return false; }
+    wchar_t t[MAX_PATH];
+    GetTempPathW(MAX_PATH, t);
+    rel.file = std::wstring(t) + L"PumpkinLoader-" + ver + L"-" + Stamp() + L".exe";
+    std::wstring err;
+    if (!WriteFileSafe(rel.file, (const uint8_t*)data.data(), (DWORD)data.size(), err)) { why = L"could not save the download: " + err; return false; }
+    rel.mod = LoadLibraryExW(rel.file.c_str(), nullptr, LOAD_LIBRARY_AS_DATAFILE | LOAD_LIBRARY_AS_IMAGE_RESOURCE);
+    bool ok = rel.mod != nullptr;
+    for (auto& p : kFiles) {
+        const uint8_t* d; DWORD n;
+        ok = ok && Resource(p.id, d, n, rel.mod) && n > 2 && d[0] == 'M' && d[1] == 'Z';
+    }
+    if (!ok) { why = L"the downloaded program does not hold the loader files"; return false; }
+    rel.exe.assign(data.begin(), data.end());
+    rel.version = ver;
+    return true;
 }
 
+static std::atomic<bool> g_useBuiltIn{false};  // Shift held on INSTALL: skip GitHub
 static void DoInstall() {
     if (GameRunning()) { SetStatus(L"Close Pumpkin Days first, then press INSTALL again."); return; }
-    SetStatus(L"Getting latest files...");
-    Sleep(700);
-    if (!FetchLatestFromGitHub()) {
-        SetStatus(L"GitHub releases aren't set up yet, so using the files inside this program...");
-        Sleep(1200);
+    Release rel;
+    std::wstring why;
+    bool web = false;
+    if (g_useBuiltIn) {
+        SetStatus(L"Shift was held: installing the files inside this program...");
+        Sleep(800);
+    } else {
+        SetStatus(L"Getting the latest PumpkinLoader from GitHub...");
+        web = FetchLatestFromGitHub(rel, why);
+        if (!web) {
+            SetStatus(L"Installing the files inside this program (" + why + L")...");
+            Sleep(1800);
+        }
     }
+    const std::wstring ver = web ? rel.version : std::wstring(PL_VERSION_W);
     SHCreateDirectoryExW(nullptr, ModsDir().c_str(), nullptr);
     std::wstring err;
-    if (!SameAsSelf(ExePath())) {
+    std::vector<uint8_t> exe, cur;
+    if (web) exe = rel.exe;
+    else if (!ReadAll(SelfPath(), exe)) { SetStatus(L"Could not read this program's own file."); return; }
+    if (!(ReadAll(ExePath(), cur) && cur == exe)) {
         SetStatus(L"Installing PumpkinLoader.exe...");
-        std::vector<uint8_t> self;
-        if (!ReadAll(SelfPath(), self) || !WriteFileSafe(ExePath(), self.data(), (DWORD)self.size(), err)) {
+        std::wstring old = ExePath() + L".old";
+        bool movedSelf = false;
+        if (_wcsicmp(ExePath().c_str(), SelfPath().c_str()) == 0) {  // replacing the running program: move it aside first
+            DeleteFileW(old.c_str());
+            movedSelf = MoveFileExW(ExePath().c_str(), old.c_str(), MOVEFILE_REPLACE_EXISTING) != 0;
+        }
+        if (!WriteFileSafe(ExePath(), exe.data(), (DWORD)exe.size(), err)) {
+            if (movedSelf) MoveFileExW(old.c_str(), ExePath().c_str(), 0);
             SetStatus(L"Could not write PumpkinLoader.exe: " + err + L". Try running PumpkinLoader.exe as administrator.");
             return;
         }
@@ -631,7 +723,7 @@ static void DoInstall() {
     for (auto& p : kFiles) {
         const uint8_t* d; DWORD n;
         SetStatus(std::wstring(L"Installing ") + p.rel + L"...");
-        if (!Resource(p.id, d, n)) { SetStatus(L"This program is damaged (missing built-in files)."); return; }
+        if (!Resource(p.id, d, n, web ? rel.mod : nullptr)) { SetStatus(L"This program is damaged (missing built-in files)."); return; }
         if (!WriteFileSafe(Bin() + L"\\" + p.rel, d, n, err)) {
             SetStatus(std::wstring(L"Could not write ") + p.rel + L": " + err + L". Try running PumpkinLoader.exe as administrator.");
             return;
@@ -641,7 +733,9 @@ static void DoInstall() {
     if (OldProxyPresent()) DeleteFileW((Bin() + L"\\xinput1_3.dll").c_str());  // 0.6 way of loading, not needed now
     SetStatus(L"Setting the Steam launch option...");
     if (!LaunchOptionSet() && !SetSteamOption(true)) return;  // status already says what to do
-    SetStatus(L"PumpkinLoader " PL_VERSION_W L" is installed! Press Play in Steam or LAUNCH GAME.");
+    std::wstring from = web ? L" (latest from GitHub)" : L"";
+    if (web && VerCmp(ver, PL_VERSION_W) > 0) from += L". Restart PumpkinLoader.exe to use the new version";
+    SetStatus(L"PumpkinLoader " + ver + L" is installed" + from + L"! Press Play in Steam or LAUNCH GAME.");
 }
 
 static void DoUninstall() {
@@ -686,7 +780,10 @@ static void DescribeState() {
     switch (g_state) {
     case State::NotFound:     SetStatus(L"Pumpkin Days was not found. Press CHANGE FOLDER and pick it."); break;
     case State::NotInstalled: SetStatus(L"Pumpkin Days found. PumpkinLoader is not installed yet."); break;
-    case State::UpToDate:     SetStatus(L"PumpkinLoader " PL_VERSION_W L" is installed and Steam starts it. Have fun!"); break;
+    case State::UpToDate:
+        SetStatus(L"PumpkinLoader " + (g_installedVer.empty() ? std::wstring(PL_VERSION_W) : g_installedVer) +
+                  L" is installed and Steam starts it. Have fun!");
+        break;
     case State::Different:    SetStatus(L"An older or different PumpkinLoader is installed. Press UPDATE."); break;
     case State::NeedsSteam:   SetStatus(L"Installed, but Steam's launch option is missing. Press FIX STEAM."); break;
     }
@@ -964,7 +1061,6 @@ static std::vector<std::wstring> ConfigFiles(const std::wstring& dir) {
 static void Rescan() {
     g_on = IsGameDir(g_game) ? ScanMods(ModsDir()) : std::vector<ModInfo>{};
     for (auto& m : g_on) m.cfgFiles = ConfigFiles(ModsDir() + L"\\" + m.folder);
-    g_off = IsGameDir(g_game) ? ScanMods(OffDir()) : std::vector<ModInfo>{};
     std::lock_guard<std::mutex> lk(g_mu);
     if (g_webReady) {
         g_web.swap(g_webPending);
@@ -984,25 +1080,14 @@ static std::wstring InUseHint(DWORD e) {
                ? L" - it is in use. Close Pumpkin Days and try again."
                : L": " + LastErrorText(e);
 }
-// Installed -> Mods_Uninstalled (never deleted, so nothing is lost)
+// Installed -> Windows Recycle Bin (the player can restore it from there).
 static void RemoveMod(const ModInfo& m) {
-    SHCreateDirectoryExW(nullptr, OffDir().c_str(), nullptr);
-    std::wstring to = FreeName(OffDir(), m.folder);
-    if (!MoveFileExW((ModsDir() + L"\\" + m.folder).c_str(), to.c_str(), 0)) {
-        SetStatus(L"Could not remove " + m.name + InUseHint(GetLastError()));
+    std::wstring dir = ModsDir() + L"\\" + m.folder;
+    if (!ToRecycleBin(dir)) {
+        SetStatus(L"Could not remove " + m.name + InUseHint(Exists(dir) ? ERROR_SHARING_VIOLATION : GetLastError()));
         return;
     }
-    SetStatus(m.name + L" moved to Uninstalled. PumpkinLoader won't load it from the next game start.");
-}
-static void RestoreMod(const ModInfo& m) {
-    std::wstring to = ModsDir() + L"\\" + m.folder;
-    if (Exists(to)) { SetStatus(L"A mod folder named \"" + m.folder + L"\" is already installed. Remove that one first."); return; }
-    SHCreateDirectoryExW(nullptr, ModsDir().c_str(), nullptr);
-    if (!MoveFileExW((OffDir() + L"\\" + m.folder).c_str(), to.c_str(), 0)) {
-        SetStatus(L"Could not restore " + m.name + InUseHint(GetLastError()));
-        return;
-    }
-    SetStatus(m.name + L" is installed again. It loads from the next game start.");
+    SetStatus(m.name + L" moved to the Recycle Bin. PumpkinLoader won't load it from the next game start.");
 }
 
 // Finds the folder that holds mod.json: dir itself or up to 2 levels below it.
@@ -1061,14 +1146,13 @@ static void DoAddMod() {
     std::wstring target = ModsDir() + L"\\" + folder, note;
     if (fs::equivalent(root, fs::path(target), ec)) { SetStatus(folder + L" is already installed."); return; }
     SHCreateDirectoryExW(nullptr, ModsDir().c_str(), nullptr);
-    if (Exists(target)) {  // older copy -> Uninstalled, never deleted
-        SHCreateDirectoryExW(nullptr, OffDir().c_str(), nullptr);
-        if (!MoveFileExW(target.c_str(), FreeName(OffDir(), folder + L" (old)").c_str(), 0)) {
-            SetStatus(L"Could not replace the installed " + folder + InUseHint(GetLastError()));
+    if (Exists(target)) {  // older copy -> Recycle Bin
+        if (!ToRecycleBin(target)) {
+            SetStatus(L"Could not replace the installed " + folder + InUseHint(ERROR_SHARING_VIOLATION));
             if (!tmp.empty()) fs::remove_all(tmp, ec);
             return;
         }
-        note = L" The old copy was moved to Uninstalled.";
+        note = L" The old copy is in the Recycle Bin.";
     }
     SetStatus(L"Copying " + folder + L"...");
     fs::copy(root, target, fs::copy_options::recursive, ec);
@@ -1079,7 +1163,7 @@ static void DoAddMod() {
 
 // ---------------------------------------------------------------- GET MODS (GitHub)
 // Plain HTTPS GET with WinHTTP (follows redirects). Sends no personal data, only a program name.
-static bool HttpGet(const std::wstring& url, std::string& out, DWORD* statusOut = nullptr, size_t maxBytes = 64u << 20) {
+static bool HttpGet(const std::wstring& url, std::string& out, DWORD* statusOut, size_t maxBytes) {
     out.clear();
     URL_COMPONENTS uc{sizeof(uc)};
     wchar_t host[256] = L"", path[2048] = L"";
@@ -1312,7 +1396,7 @@ static void Panel(Graphics& g, RectF r, float rad = 10.f, BYTE alpha = 240) {
     g.DrawPath(&green, &p);
 }
 
-static std::vector<ModInfo>& ShownMods() { return g_showWeb ? g_web : g_showOff ? g_off : g_on; }
+static std::vector<ModInfo>& ShownMods() { return g_showWeb ? g_web : g_on; }
 static float MaxScroll() {
     if (g_showWeb) return 0;
     float content = ShownMods().size() * kRowH + 12;
@@ -1373,18 +1457,18 @@ static void LayoutButtons() {
         g_buttons.push_back({B_LOG, RectF(312, 598 + DY(), 150, 30), L"Open Log File", true});
     } else if (g_page == Page::Edit) {
         size_t n = g_cfgMod.cfgFiles.size();
-        float w = n ? (std::min)(220.f, (840.f - (n - 1) * 8.f) / n) : 0;
+        float w = n ? (std::min)(220.f, (700.f - (n - 1) * 8.f) / n) : 0;  // room for Open File on the right
         for (size_t k = 0; k < n; ++k)
             g_buttons.push_back({B_FILE + (int)k, RectF(60 + k * (w + 8), 80, w, 38), g_cfgMod.cfgFiles[k], false});
         g_buttons.push_back({B_BACK, RectF(60, 598 + DY(), 120, 30), L"< Back", true});
         g_buttons.push_back({B_CFG_SAVE, RectF(186, 598 + DY(), 120, 30), L"Save", true});
         g_buttons.push_back({B_CFG_REVERT, RectF(312, 598 + DY(), 120, 30), L"Undo All", true});
         g_buttons.push_back({B_CFG_FOLDER, RectF(438, 598 + DY(), 150, 30), L"Open Folder", true});
+        g_buttons.push_back({B_CFG_TEXT, RectF(780, 84, 120, 30), L"Open File", true});
     } else {
-        g_buttons.push_back({B_TAB_ON, RectF(60, 80, 200, 38), L"INSTALLED (" + std::to_wstring(g_on.size()) + L")", false});
-        g_buttons.push_back({B_TAB_OFF, RectF(268, 80, 230, 38), L"UNINSTALLED (" + std::to_wstring(g_off.size()) + L")", false});
-        g_buttons.push_back({B_TAB_WEB, RectF(506, 80, 170, 38), L"GET MODS", false});
-        g_buttons.push_back({B_ADDMOD, RectF(684, 80, 216, 38), L"ADD MOD...", false});
+        g_buttons.push_back({B_TAB_ON, RectF(60, 80, 276, 38), L"INSTALLED (" + std::to_wstring(g_on.size()) + L")", false});
+        g_buttons.push_back({B_TAB_WEB, RectF(344, 80, 276, 38), L"GET MODS", false});
+        g_buttons.push_back({B_ADDMOD, RectF(628, 80, 272, 38), L"ADD MOD...", false});
         auto& mods = ShownMods();
         if (g_showWeb) {
             static const wchar_t* types[] = {L"TYPE: ANY", L"TYPE: DLL", L"TYPE: LUA", L"TYPE: CONTENT"};
@@ -1409,8 +1493,8 @@ static void LayoutButtons() {
             RectF b(row.GetRight() - 124, row.Y + (row.Height - 32) / 2, 112, 32);
             if (b.Y >= ListRect().Y + 4 && b.GetBottom() <= ListRect().GetBottom() - 4)  // only fully visible ones are clickable
             {
-                g_buttons.push_back({B_ROW + (int)i, b, g_showOff ? L"Restore" : L"Remove", true});
-                if (!g_showOff && !mods[i].cfgFiles.empty()) {
+                g_buttons.push_back({B_ROW + (int)i, b, L"Remove", true});
+                if (!mods[i].cfgFiles.empty()) {
                     RectF sb = b;
                     sb.Offset(-120, 0);
                     g_buttons.push_back({B_SET + (int)i, sb, L"Settings", true});
@@ -1419,8 +1503,7 @@ static void LayoutButtons() {
         }
         g_buttons.push_back({B_BACK, RectF(60, 598 + DY(), 120, 30), L"< Back", true});
         g_buttons.push_back({B_OPEN_MODS, RectF(186, 598 + DY(), 170, 30), L"Open Mods Folder", true});
-        g_buttons.push_back({B_OPEN_OFF, RectF(362, 598 + DY(), 190, 30), L"Open Uninstalled", true});
-        if (g_showWeb) g_buttons.push_back({B_WEB_REFRESH, RectF(558, 598 + DY(), 120, 30), L"Refresh", true});
+        if (g_showWeb) g_buttons.push_back({B_WEB_REFRESH, RectF(362, 598 + DY(), 120, 30), L"Refresh", true});
     }
     g_buttons.push_back({B_MIN, RectF(844 + g_ox, 12, 30, 30), L"_", true});  // window's top-right corner
     g_buttons.push_back({B_MAX, RectF(880 + g_ox, 12, 30, 30), IsZoomed(g_hwnd) ? L"\u2750" : L"\u25A1", true});
@@ -1437,7 +1520,6 @@ static bool Enabled(int id) {
     case B_LOG: return game && Exists(LoaderDir() + L"\\PumpkinLoader.log");
     case B_GAMEDIR: return game;
     case B_OPEN_MODS: return game;
-    case B_OPEN_OFF: return game && Exists(OffDir());
     case B_CFG_SAVE: return !g_cfgLocked && g_cfgDirty;
     case B_CFG_REVERT: return !g_cfgLocked && g_cfgDirty;
     case B_PG_PREV: return g_webPage > 0;
@@ -1448,8 +1530,7 @@ static bool Enabled(int id) {
 
 static void DrawButton(Graphics& g, const Button& b) {
     bool en = Enabled(b.id), hot = en && g_hover == b.id, down = hot && g_down == b.id;
-    bool selectedTab = (b.id == B_TAB_ON && !g_showOff && !g_showWeb) || (b.id == B_TAB_OFF && g_showOff && !g_showWeb) ||
-                       (b.id == B_TAB_WEB && g_showWeb) || (b.id == B_LAUNCH && en) || (b.id == B_F_WORKS && g_fWorks) ||
+    bool selectedTab = (b.id == B_TAB_ON && !g_showWeb) || (b.id == B_TAB_WEB && g_showWeb) || (b.id == B_LAUNCH && en) || (b.id == B_F_WORKS && g_fWorks) ||
                        (b.id == B_F_NEW && g_fNew) || (b.id == B_F_TYPE && g_fType != 0) ||
                        (g_page == Page::Edit && b.id == B_FILE + g_cfgFile);
     RectF r = b.r;
@@ -1469,7 +1550,7 @@ static void DrawButton(Graphics& g, const Button& b) {
     Color top = b.mini ? Color(255, 160, 104, 82) : Color(255, 250, 244, 228);
     Color bot = b.mini ? Color(255, 128, 78, 60) : Color(255, 232, 220, 192);
     if (hot) top = b.mini ? Color(255, 182, 124, 98) : Color(255, 255, 252, 240);
-    if ((b.id == B_TAB_ON || b.id == B_TAB_OFF || b.id == B_TAB_WEB || b.id == B_F_WORKS || b.id == B_F_NEW || b.id == B_F_TYPE ||
+    if ((b.id == B_TAB_ON || b.id == B_TAB_WEB || b.id == B_F_WORKS || b.id == B_F_NEW || b.id == B_F_TYPE ||
          (g_page == Page::Edit && b.id >= B_FILE)) && !selectedTab) { top = Color(255, 214, 196, 166); bot = Color(255, 194, 174, 142); }
     if (!en) { top = Color(255, 205, 196, 180); bot = Color(255, 180, 170, 152); }
     LinearGradientBrush fill(PointF(0, r.Y), PointF(0, r.GetBottom()), top, bot);
@@ -1656,7 +1737,7 @@ static void DrawModsPage(Graphics& g) {
     RoundRect(clip, inner, 10);
     g.SetClip(&clip);
     if (mods.empty())
-        Text(g, g_showOff ? L"No uninstalled mods. Mods you remove are kept here." : L"No mods installed yet. Press ADD MOD... to add one.",
+        Text(g, L"No mods installed yet. Press GET MODS or ADD MOD... to add one.",
              g_family, 20.f, ListRect(), Color(255, 140, 96, 76));
     for (size_t i = 0; i < mods.size(); ++i) {
         RectF row = RowRect(i);
@@ -1668,7 +1749,7 @@ static void DrawModsPage(Graphics& g) {
         g.FillPath(&rb, &rp);
         // name + small line (version, author, description)
         std::wstring name = m.name + (m.enabled ? L"" : L"  (off in mod.json)");
-        float textRight = row.GetRight() - (!g_showOff && !m.cfgFiles.empty() ? 260 : 140);
+        float textRight = row.GetRight() - (!m.cfgFiles.empty() ? 260 : 140);
         float right = textRight;
         if (m.noManifest) Badge(g, right, row.Y + 6, L"NO MOD.JSON", Color(255, 150, 150, 150));
         if (m.content) Badge(g, right, row.Y + 6, L"CONTENT", Color(255, 92, 150, 60));
@@ -1712,7 +1793,7 @@ static Color LineColor(const std::wstring& m) {
     return Color(255, 92, 44, 34);
 }
 
-// ---- mod settings editor: plain text of one .ini / .json file; read only while the game runs
+// ---- mod settings page: one .ini / .json file as a form (settings_form.cpp); read only while the game runs
 static RectF EditorRect() { return RectF(60, 128, 840, 360 + DY()); }
 static std::wstring CfgPath() {
     if (g_cfgFile < 0 || g_cfgFile >= (int)g_cfgMod.cfgFiles.size()) return L"";
@@ -1720,22 +1801,12 @@ static std::wstring CfgPath() {
 }
 static void CfgSetLocked(bool locked) {
     g_cfgLocked = locked;
-    if (g_cfgEdit) SendMessageW(g_cfgEdit, EM_SETREADONLY, locked, 0);
+    g_form.SetLocked(locked);
     InvalidateRect(g_hwnd, nullptr, FALSE);
 }
 static void CfgLoad() {
-    std::vector<uint8_t> raw;
-    std::string t;
-    if (ReadAll(CfgPath(), raw)) t.assign(raw.begin(), raw.end());
-    if (t.size() >= 3 && (uint8_t)t[0] == 0xEF && (uint8_t)t[1] == 0xBB && (uint8_t)t[2] == 0xBF) t.erase(0, 3);
-    std::wstring w = Utf8ToWide(t), crlf;  // the edit box wants \r\n
-    for (size_t i = 0; i < w.size(); ++i) {
-        if (w[i] == L'\n' && (i == 0 || w[i - 1] != L'\r')) crlf += L'\r';
-        crlf += w[i];
-    }
-    g_cfgLoading = true;
-    SetWindowTextW(g_cfgEdit, crlf.c_str());
-    g_cfgLoading = false;
+    std::wstring err;
+    if (!g_form.Load(CfgPath(), err)) SetStatus(err);
     g_cfgDirty = false;
     InvalidateRect(g_hwnd, nullptr, FALSE);
 }
@@ -1756,30 +1827,10 @@ bool CfgSave() {
         SetStatus(L"Pumpkin Days is running: settings can only be changed while the game is closed.");
         return false;
     }
-    int len = GetWindowTextLengthW(g_cfgEdit);
-    std::wstring w(len + 1, L'\0');
-    GetWindowTextW(g_cfgEdit, w.data(), len + 1);
-    w.resize(len);
-    std::wstring lf;  // back to the file's \n
-    for (wchar_t c : w) if (c != L'\r') lf += c;
-    std::string text = WideToUtf8(lf);
     const std::wstring& name = g_cfgMod.cfgFiles[g_cfgFile];
-    if (name.size() > 5 && _wcsicmp(name.c_str() + name.size() - 5, L".json") == 0) {
-        try {
-            (void)nlohmann::json::parse(text, nullptr, true, true);  // comments allowed, like the loader reads it
-        } catch (const std::exception& e) {
-            MessageBoxW(g_hwnd, (name + L" is not valid JSON, so it was not saved:\n\n" + Utf8ToWide(e.what()) +
-                                 L"\n\nCheck commas, quotes and brackets near that spot.").c_str(),
-                        L"PumpkinLoader", MB_OK | MB_ICONWARNING);
-            return false;
-        }
-    }
-    std::wstring path = CfgPath();
-    CopyFileW(path.c_str(), (path + L".bak").c_str(), FALSE);  // the version before this save
-    std::ofstream o(path, std::ios::binary | std::ios::trunc);
-    o.write(text.data(), (std::streamsize)text.size());
-    if (!o) {
-        SetStatus(L"Could not save " + name + L".");
+    std::wstring err;
+    if (!g_form.Save(err)) {
+        MessageBoxW(g_hwnd, (name + L" was not saved.\n\n" + err).c_str(), L"PumpkinLoader", MB_OK | MB_ICONWARNING);
         return false;
     }
     g_cfgDirty = false;
@@ -1804,7 +1855,7 @@ static void DrawEditPage(Graphics& g) {
     g.FillPath(&f, &p);
     std::wstring info = g_cfgLocked ? L"Pumpkin Days is running: read only. Close the game to change these settings."
                                     : g_cfgDirty ? L"Changed - press Save. Changes are used the next time the game starts."
-                                                 : L"Edit the values, then press Save. The game must be closed.";
+                                                 : L"Tick boxes, click a key to change it, type values, then press Save.";
     Text(g, info, g_uiFamily.get(), 13.f, RectF(60, 491 + DY(), 840, 20),
          g_cfgLocked ? Color(255, 255, 214, 200) : Color(255, 255, 246, 226), Color(170, 70, 35, 20), 2.5f,
          StringAlignmentCenter, FontStyleBold);
@@ -2045,17 +2096,11 @@ static void Relayout() {
             if (old) DeleteObject(old);
         }
     }
-    if (g_cfgEdit) {
+    if (g_form.Hwnd()) {
         RectF r = EditorRect();
-        MoveWindow(g_cfgEdit, (int)std::lround((r.X + 16 + g_ox) * s), (int)std::lround((r.Y + 14) * s),
-                   (int)std::lround((r.Width - 26) * s), (int)std::lround((r.Height - 26) * s), TRUE);
-        if (fontChange) {
-            HFONT old = g_cfgFont;
-            g_cfgFont = CreateFontW(-(int)std::lround(15 * s), 0, 0, 0, FW_NORMAL, 0, 0, 0, DEFAULT_CHARSET, 0, 0,
-                                    CLEARTYPE_QUALITY, 0, L"Consolas");
-            SendMessageW(g_cfgEdit, WM_SETFONT, (WPARAM)g_cfgFont, TRUE);
-            if (old) DeleteObject(old);
-        }
+        RECT pr{(LONG)std::lround((r.X + 8 + g_ox) * s), (LONG)std::lround((r.Y + 8) * s),
+                (LONG)std::lround((r.GetRight() - 8 + g_ox) * s), (LONG)std::lround((r.GetBottom() - 8) * s)};
+        g_form.SetBounds(pr, s);
     }
     if (g_search) {
         RectF r = SearchRect();
@@ -2083,12 +2128,12 @@ static void GoPage(Page p) {
     g_scroll = 0;
     g_hover = g_down = NONE;
     ShowWindow(g_edit, p == Page::Console ? SW_SHOW : SW_HIDE);
-    ShowWindow(g_cfgEdit, p == Page::Edit ? SW_SHOW : SW_HIDE);
+    g_form.Show(p == Page::Edit);
     UpdateSearchBox();
     if (p == Page::Edit) {
         CfgLoad();
         CfgSetLocked(GameRunning());
-        SetFocus(g_cfgEdit);
+        SetFocus(g_form.Hwnd());
         SetStatus(g_cfgLocked ? L"Pumpkin Days is running, so the settings are read only." : L"Settings of " + g_cfgMod.name + L".");
         return;
     }
@@ -2099,7 +2144,7 @@ static void GoPage(Page p) {
                            : L"Pumpkin Days is not running. LAUNCH GAME starts it.");
     } else if (p == Page::Mods) {
         Rescan();
-        SetStatus(L"Mods in PumpkinLoader\\Mods are loaded. Removed mods wait in Mods_Uninstalled.");
+        SetStatus(L"Mods in PumpkinLoader\\Mods are loaded. Removed mods go to the Recycle Bin.");
     } else {
         SetFocus(g_hwnd);
         DescribeState();
@@ -2137,8 +2182,7 @@ static void Click(int id) {
                 RunTask(DoInstallWeb);
                 return;
             }
-            if (g_showOff) RestoreMod(m);
-            else RemoveMod(m);  // no "really delete?": it is only moved, RESTORE brings it back
+            RemoveMod(m);  // no "really delete?": it goes to the Recycle Bin, where it can be restored
             Rescan();
             g_scroll = (std::min)(g_scroll, MaxScroll());
         }
@@ -2148,6 +2192,7 @@ static void Click(int id) {
     switch (id) {
     case B_INSTALL: {
         g_mayCloseSteam = false;
+        g_useBuiltIn = GetKeyState(VK_SHIFT) < 0;  // Shift + INSTALL = the files inside this exe, no download
         if (ProcRunning(L"steam.exe") && !LaunchOptionSet()) {
             int a = MessageBoxW(g_hwnd,
                 L"PumpkinLoader sets Pumpkin Days' Steam launch option, so Play in Steam starts the game with mods.\n\n"
@@ -2186,8 +2231,11 @@ static void Click(int id) {
     case B_CFG_SAVE: CfgSave(); break;
     case B_CFG_REVERT: CfgLoad(); SetStatus(L"Changes undone."); break;
     case B_CFG_FOLDER: Open(ModsDir() + L"\\" + g_cfgMod.folder); break;
-    case B_TAB_ON: g_showOff = false; g_showWeb = false; g_scroll = 0; UpdateSearchBox(); break;
-    case B_TAB_OFF: g_showOff = true; g_showWeb = false; g_scroll = 0; UpdateSearchBox(); break;
+    case B_CFG_TEXT:  // the raw file, for lists of groups the form can't show; Undo All reads it again
+        ShellExecuteW(g_hwnd, L"open", L"notepad.exe", (L"\"" + CfgPath() + L"\"").c_str(), nullptr, SW_SHOWNORMAL);
+        SetStatus(L"Opened " + g_cfgMod.cfgFiles[g_cfgFile] + L" in Notepad. Press Undo All here to see your changes.");
+        break;
+    case B_TAB_ON: g_showWeb = false; g_scroll = 0; UpdateSearchBox(); break;
     case B_TAB_WEB:
         g_showWeb = true;
         g_scroll = 0;
@@ -2202,7 +2250,6 @@ static void Click(int id) {
     case B_WEB_REFRESH: RunTask(DoFetchWeb); break;
     case B_ADDMOD:
         if (PickPath(false, L"Pick a mod: its .zip file, or the mod.json inside its folder", g_addPath)) {
-            g_showOff = false;
             g_showWeb = false;
             UpdateSearchBox();
             RunTask(DoAddMod);
@@ -2212,7 +2259,6 @@ static void Click(int id) {
         SHCreateDirectoryExW(nullptr, ModsDir().c_str(), nullptr);
         Open(ModsDir());
         break;
-    case B_OPEN_OFF: Open(OffDir()); break;
     case B_FOLDER: PickGameFolder(); break;
     case B_GITHUB:
         if (kGitHubRepo[0]) Open(std::wstring(L"https://github.com/") + kGitHubRepo + L"/releases");
@@ -2304,6 +2350,7 @@ static LRESULT CALLBACK WndProc(HWND h, UINT m, WPARAM wp, LPARAM lp) {
             g_follow = g_conScroll >= ConMaxScroll() - 1;
             InvalidateRect(h, nullptr, FALSE);
         }
+        if (g_page == Page::Edit) g_form.Scroll(GET_WHEEL_DELTA_WPARAM(wp));
         if (g_page == Page::Mods && g_showWeb) {
             g_webPage += GET_WHEEL_DELTA_WPARAM(wp) > 0 ? -1 : 1;
             g_webPage = (std::max)(0, (std::min)(g_webPage, WebPages() - 1));
@@ -2328,10 +2375,6 @@ static LRESULT CALLBACK WndProc(HWND h, UINT m, WPARAM wp, LPARAM lp) {
         return 0;
     }
     case WM_COMMAND:
-        if ((HWND)lp == g_cfgEdit && HIWORD(wp) == EN_CHANGE) {
-            if (!g_cfgLoading && !g_cfgDirty) { g_cfgDirty = true; InvalidateRect(h, nullptr, FALSE); }
-            return 0;
-        }
         if ((HWND)lp == g_search && HIWORD(wp) == EN_CHANGE) {
             wchar_t buf[256] = L"";
             GetWindowTextW(g_search, buf, 256);
@@ -2339,13 +2382,6 @@ static LRESULT CALLBACK WndProc(HWND h, UINT m, WPARAM wp, LPARAM lp) {
             g_webPage = 0;
             InvalidateRect(h, nullptr, FALSE);
             return 0;
-        }
-        break;
-    case WM_CTLCOLORSTATIC:  // read-only edit box
-        if ((HWND)lp == g_cfgEdit) {
-            SetBkColor((HDC)wp, RGB(236, 226, 212));
-            SetTextColor((HDC)wp, RGB(120, 90, 70));
-            return (LRESULT)g_roBrush;
         }
         break;
     case WM_CTLCOLOREDIT:
@@ -2427,8 +2463,6 @@ static int TestVdf(int argc, LPWSTR* argv) {
 static void Cleanup(ULONG_PTR token) {
     DeleteObject(g_editFont);
     if (g_searchFont) DeleteObject(g_searchFont);
-    if (g_cfgFont) DeleteObject(g_cfgFont);
-    if (g_roBrush) DeleteObject(g_roBrush);
     DeleteObject(g_editBrush);
     g_wood.reset();
     g_logo.reset();
@@ -2495,10 +2529,11 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int show) {
     g_editProc = (WNDPROC)SetWindowLongPtrW(g_edit, GWLP_WNDPROC, (LONG_PTR)EditProc);
     g_search = CreateWindowExW(0, L"EDIT", L"", WS_CHILD | ES_AUTOHSCROLL, 0, 0, 10, 10, g_hwnd, nullptr, inst, nullptr);
     SendMessageW(g_search, EM_SETCUEBANNER, TRUE, (LPARAM)L"Search mods...");
-    g_roBrush = CreateSolidBrush(RGB(236, 226, 212));
-    g_cfgEdit = CreateWindowExW(0, L"EDIT", L"", WS_CHILD | WS_VSCROLL | WS_HSCROLL | ES_MULTILINE | ES_AUTOVSCROLL | ES_AUTOHSCROLL |
-                                ES_WANTRETURN | ES_NOHIDESEL, 0, 0, 10, 10, g_hwnd, nullptr, inst, nullptr);
-    SendMessageW(g_cfgEdit, EM_SETLIMITTEXT, 4 * 1024 * 1024, 0);
+    g_form.Create(g_hwnd, inst);  // the mod settings form (hidden until a mod's Settings is opened)
+    g_form.onChange = [] {
+        if (!g_cfgDirty) { g_cfgDirty = true; InvalidateRect(g_hwnd, nullptr, FALSE); }
+    };
+    Relayout();
     std::thread(PipeThread).detach();
 
     // Started by Steam with %command%? Then start the game with the loader and show its console.
@@ -2531,6 +2566,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int show) {
     }
     if (argv) LocalFree(argv);
     if (g_game.empty()) g_game = FindGame();
+    if (IsGameDir(g_game)) DeleteFileW((ExePath() + L".old").c_str());  // left by an update of the running program
     g_state = Detect();
     Rescan();
     if ((startMods || !g_addPath.empty()) && IsGameDir(g_game)) GoPage(Page::Mods);

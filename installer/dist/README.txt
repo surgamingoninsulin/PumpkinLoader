@@ -4,12 +4,16 @@ Fan-made. Not made by or affiliated with the Pumpkin Days developers.
 
 EASY WAY: PumpkinLoader.exe
   Close Pumpkin Days, run PumpkinLoader.exe and press INSTALL.
+  INSTALL / REINSTALL downloads the latest PumpkinLoader from GitHub first (offline, or with
+  Shift held, it installs the files inside this exe).
   It finds the game through Steam by itself. If it can't, press CHANGE FOLDER.
   INSTALL also sets Pumpkin Days' Steam launch option (Steam closes for a moment to save it),
   so pressing Play in Steam starts the game with mods.
   PumpkinLoader.exe also has:
     LAUNCH GAME   starts Steam if needed, then Pumpkin Days
-    MANAGE MODS   add a mod (.zip or its mod.json), remove (moved to Mods_Uninstalled), restore
+    MANAGE MODS   add a mod (.zip or its mod.json), remove (moved to the Recycle Bin),
+                  change a mod's settings in a form (checkboxes, hotkeys, values;
+                  + adds a setting/item to a .json, x removes one)
     CONSOLE       the loader's log and commands (type help) while the game runs
 
 HOW IT WORKS

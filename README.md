@@ -9,7 +9,8 @@ Fan-made. Not made by or affiliated with the Pumpkin Days developers.
 
 1. Download the latest zip from [Releases](../../releases) and unpack it.
 2. Close Pumpkin Days, run `PumpkinLoader.exe` and press **INSTALL**.
-   It finds the game through Steam and sets the Steam launch option for you.
+   It downloads the latest PumpkinLoader from GitHub, finds the game through Steam and sets the Steam launch option for you.
+   (Offline, or with **Shift** held, it installs the files inside the exe instead.)
 3. Press Play in Steam as usual. The game now starts with mods.
 
 `PumpkinLoader.exe` also has:
@@ -18,9 +19,11 @@ Fan-made. Not made by or affiliated with the Pumpkin Days developers.
 |---|---|
 | **LAUNCH GAME** | Starts Steam if needed, then Pumpkin Days |
 | **GET MODS** | Lists mods from GitHub and installs them with one click |
-| **MANAGE MODS** | Add a mod (.zip or its `mod.json`), remove it or restore it |
+| **MANAGE MODS** | Add a mod (.zip or its `mod.json`), remove it (it goes to the Recycle Bin) or change its settings |
 | **CONSOLE** | The loader's log and console commands (type `help`) while the game runs |
 | **UNINSTALL** | Removes the loader and clears the Steam launch option |
+
+**Settings** on a mod opens its `.ini` / `.json` files as a form: checkboxes for on/off values, click-and-press buttons for hotkeys, and fields for numbers and text. In `.json` files (like `content.json`) every group and list ends with a **+ Add setting** / **+ Add item** button: type a name, pick a type (text, number, on/off, list, group, or a copy of the entry above) and it is added; **✕** removes a setting, group or item. Comments in the file show as help text, and saving keeps the file's comments and layout.
 
 Mods go in `<game>\PumpkinOnline\Binaries\Win64\PumpkinLoader\Mods\`, with one folder per mod.
 Add `-nomods` after `%command%` in the launch options to start the plain game.
@@ -120,4 +123,4 @@ build.bat     :: builds the loader, the Lua module and PumpkinLoader.exe into bu
 package.bat   :: makes dist\PumpkinLoader-<version>.zip
 ```
 
-The C++ mod API is in [`include/PumpkinLoader/`](include/PumpkinLoader/). The four mods above are working examples to start from.
+The C++ mod API is in [`include/PumpkinLoader/`](include/PumpkinLoader/). To make your own mod, start with [PumpkinModExamples](https://github.com/surgamingoninsulin/PumpkinModExamples): one example of each mod type, explained step by step.
