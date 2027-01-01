@@ -23,7 +23,7 @@ Fan-made. Not made by or affiliated with the Pumpkin Days developers.
 | **CONSOLE** | The loader's log and console commands (type `help`) while the game runs |
 | **UNINSTALL** | Removes the loader and clears the Steam launch option |
 
-**Settings** on a mod opens its `.ini` / `.json` files as a form: checkboxes for on/off values, click-and-press buttons for hotkeys, and fields for numbers and text. In `.json` files (like `content.json`) every group and list ends with a **+ Add setting** / **+ Add item** button: type a name, pick a type (text, number, on/off, list, group, or a copy of the entry above) and it is added; **✕** removes a setting, group or item. Comments in the file show as help text, and saving keeps the file's comments and layout.
+**Settings** on a mod opens its `.ini` / `.json` files as a form: checkboxes for on/off values, click-and-press buttons for hotkeys, and fields for numbers and text. In `.json` settings files every group and list ends with a **+ Add setting** / **+ Add item** button: type a name, pick a type (text, number, on/off, list, group, or a copy of the entry above) and it is added; **✕** removes a setting, group or item. Comments in the file show as help text, and saving keeps the file's comments and layout.
 
 Mods go in `<game>\PumpkinOnline\Binaries\Win64\PumpkinLoader\Mods\`, with one folder per mod.
 Add `-nomods` after `%command%` in the launch options to start the plain game.

@@ -121,6 +121,9 @@ static std::unique_ptr<FontFamily> g_uiFamily;   // Segoe UI for small text
 static std::unique_ptr<Bitmap> g_wood, g_logo;
 constexpr UINT WM_APP_REFRESH = WM_APP + 1;
 constexpr UINT WM_APP_LATEST = WM_APP + 30;  // the GitHub version check finished
+// Sent by the copy Steam starts (LAUNCH GAME) to the window that asked Steam: "I took over, close now".
+static const UINT WM_PL_HANDOVER = RegisterWindowMessageW(L"PumpkinLoader.Handover");
+static const wchar_t* kWndClass = L"PumpkinLoaderInstaller";
 
 // mod list geometry
 static float g_lh = 640.f, g_ox = 0.f;  // layout height (grows with the window) and x offset (centring)
@@ -858,9 +861,11 @@ static void DoLaunch() {
     for (int i = 0; i < 180; ++i) {
         if (GameRunning()) {
             if (viaUs) {
-                SetStatus(L"Pumpkin Days is running! Its console opened in a new PumpkinLoader window.");
-                Sleep(2500);
-                PostMessageW(g_hwnd, WM_CLOSE, 0, 0);  // that window takes over
+                // the copy Steam started takes this window's place and closes it (WM_PL_HANDOVER);
+                // this is only the fallback for an older copy in the game folder that does not do that
+                SetStatus(L"Pumpkin Days is running! Its console opens in this place.");
+                Sleep(4000);
+                PostMessageW(g_hwnd, WM_PL_HANDOVER, 0, 0);
             } else {
                 SetStatus(L"Pumpkin Days is running (without mods).");
             }
@@ -1092,7 +1097,8 @@ static std::vector<std::wstring> ConfigFiles(const std::wstring& dir) {
     for (const auto& e : fs::directory_iterator(dir, ec)) {
         if (!e.is_regular_file(ec)) continue;
         std::wstring n = e.path().filename().wstring(), x = e.path().extension().wstring();
-        if (_wcsicmp(n.c_str(), L"mod.json") == 0) continue;  // the loader's own file
+        if (_wcsicmp(n.c_str(), L"mod.json") == 0) continue;      // the loader's own file
+        if (_wcsicmp(n.c_str(), L"content.json") == 0) continue;  // the mod's content, not settings
         if (_wcsicmp(x.c_str(), L".ini") == 0 || _wcsicmp(x.c_str(), L".json") == 0) out.push_back(n);
     }
     std::sort(out.begin(), out.end(), [](const std::wstring& a, const std::wstring& b) { return _wcsicmp(a.c_str(), b.c_str()) < 0; });
@@ -2498,6 +2504,12 @@ static LRESULT CALLBACK WndProc(HWND h, UINT m, WPARAM wp, LPARAM lp) {
         return 0;
     case WM_DESTROY: PostQuitMessage((int)g_gameExit); return 0;
     }
+    if (m == WM_PL_HANDOVER && m != 0) {
+        if (g_shell) return 0;  // the window holding the game never hands over
+        ShowWindow(h, SW_HIDE);
+        DestroyWindow(h);
+        return 0;
+    }
     return DefWindowProcW(h, m, wp, lp);
 }
 
@@ -2564,7 +2576,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int show) {
     wc.hInstance = inst;
     wc.hIcon = wc.hIconSm = icon;
     wc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
-    wc.lpszClassName = L"PumpkinLoaderInstaller";
+    wc.lpszClassName = kWndClass;
     RegisterClassExW(&wc);
 
     int w = (int)std::lround(kW * g_scale), hgt = (int)std::lround(kH * g_scale);
@@ -2604,7 +2616,25 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int show) {
         GoPage(Page::Console);
         SetStatus(shellProblem.empty() ? L"Pumpkin Days is starting with PumpkinLoader..." : shellProblem);
         SetTimer(g_hwnd, 1, 120, nullptr);
+        // LAUNCH GAME in an open PumpkinLoader window: open exactly where it is (same size, maximized
+        // or not) and close it, so it looks like one window that switched to the console
+        HWND prev = nullptr;
+        for (HWND c = nullptr; (c = FindWindowExW(nullptr, c, kWndClass, nullptr)) != nullptr;)
+            if (c != g_hwnd && IsWindowVisible(c)) { prev = c; break; }
+        if (prev) {
+            WINDOWPLACEMENT wp{sizeof(wp)};
+            if (GetWindowPlacement(prev, &wp)) {
+                if (wp.showCmd == SW_SHOWMINIMIZED || wp.showCmd == SW_MINIMIZE) wp.showCmd = SW_SHOWNORMAL;
+                show = (int)wp.showCmd;
+                wp.showCmd = SW_HIDE;  // place it now, show it below
+                SetWindowPlacement(g_hwnd, &wp);
+            }
+        }
         ShowWindow(g_hwnd, show);
+        if (prev) {
+            SetForegroundWindow(g_hwnd);
+            PostMessageW(prev, WM_PL_HANDOVER, 0, 0);
+        }
         UpdateWindow(g_hwnd);
         MSG msg;
         while (GetMessageW(&msg, nullptr, 0, 0) > 0) {
