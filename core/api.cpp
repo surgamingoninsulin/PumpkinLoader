@@ -98,6 +98,36 @@ PL_Object* ApiLoadObject(const char* path) {
     return P(o);
 }
 
+PL_Object* ApiConstructObject(PL_Object* cls, PL_Object* outer, const char* name) {
+    if (!cls || !hooks::OnGameThread() || !ue::g.StaticConstructObject) return nullptr;
+    static UObject* transient = ue::FindObjectByPath("/Engine/Transient");
+    if (!outer) outer = P(transient ? transient : ue::FindObjectByPath("/Engine/Transient"));
+    if (!outer) return nullptr;
+    ue::FName fname{0, 0};
+    if (name && *name) {  // KismetStringLibrary::Conv_StringToName(FString) -> FName
+        static UObject* lib = ue::FindObjectByPath("/Script/Engine.Default__KismetStringLibrary");
+        static UObject* fn = ue::FindObjectByPath("/Script/Engine.KismetStringLibrary:Conv_StringToName");
+        if (!lib || !fn) return nullptr;
+        std::wstring w(name, name + strlen(name));
+        struct { const wchar_t* data; int32_t num, max; } str{w.c_str(), static_cast<int32_t>(w.size() + 1), static_cast<int32_t>(w.size() + 1)};
+        alignas(8) uint8_t params[64] = {};
+        const int inOff = ue::ParamOffset(fn, "InString"), outOff = ue::ParamOffset(fn, "ReturnValue");
+        if (inOff < 0 || outOff < 0) return nullptr;
+        memcpy(params + inOff, &str, sizeof str);
+        ue::g.ProcessEvent(lib, fn, params);
+        memcpy(&fname, params + outOff, sizeof fname);
+    }
+    // UObject* StaticConstructObject_Internal(UClass*, UObject* outer, FName, EObjectFlags,
+    //                                         UObject* template, bool copyTransients, FObjectInstancingGraph*)
+    using Fn = UObject*(__fastcall*)(UObject*, UObject*, ue::FName, uint32_t, UObject*, bool, void*);
+    return P(reinterpret_cast<Fn>(ue::g.StaticConstructObject)(U(cls), U(outer), fname, 0, nullptr, false, nullptr));
+}
+int ApiRegisterComponent(PL_Object* comp) {
+    if (!comp || !hooks::OnGameThread() || !ue::g.RegisterComponent) return -1;
+    reinterpret_cast<void(__fastcall*)(UObject*)>(ue::g.RegisterComponent)(U(comp));
+    return 0;
+}
+
 const PL_API kApi = {
     sizeof(PL_API), PL_API_VERSION, ApiLog,
     ApiFindObject, ApiGetClass, ApiGetName, ApiGetPathName, ApiObjectCount, ApiObjectAt,
@@ -108,6 +138,7 @@ const PL_API kApi = {
     ApiChatPrint,
     ApiReplaceTexture, ApiAddConsoleCommand,
     ApiLoadObject,
+    ApiConstructObject, ApiRegisterComponent,
 };
 }  // namespace
 

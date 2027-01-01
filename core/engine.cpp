@@ -20,6 +20,9 @@ constexpr Sig kStaticConstructObject{"StaticConstructObject_Internal",
                                      "4C 89 44 24 18 55 53 56 57 41 56 48 8D AC 24 60 FF FF FF"};
 constexpr Sig kStaticLoadObject{"StaticLoadObject", "40 55 56 41 54 41 56 41 57 48 8D AC 24 60 FE FF FF"};
 constexpr Sig kFNameToString{"FName::ToString", "40 53 48 83 EC 20 33 C0 48 8B DA 48 89 02 48 89 42 08"};
+// UActorComponent::RegisterComponent (reads the owner at +0xA8, then RegisterComponentWithWorld).
+constexpr Sig kRegisterComponent{"RegisterComponent",
+                                 "48 89 5C 24 08 57 48 83 EC 20 48 8B 99 A8 00 00 00 48 8B F9 48 85 DB 74 28"};
 constexpr Sig kGetNames{"FName::GetNames", "48 83 EC 28 48 8B 05 ?? ?? ?? ?? 48 85 C0 75 50 B9 08 04 00 00"};
 
 uint8_t* Find(const Section& text, const Sig& s) {
@@ -106,6 +109,7 @@ bool Resolve() {
     g.StaticConstructObject = sco;
     g.StaticLoadObject = slo;
     g.FNameToString = tos;
+    g.RegisterComponent = Find(text, kRegisterComponent);  // optional: only API v5 needs it
     if (gn) g.NameTablePtr = reinterpret_cast<FNameTable**>(RipTarget(gn + 4, 3, 7));
     return pe && sfo && sco && slo && tos && gn;
 }

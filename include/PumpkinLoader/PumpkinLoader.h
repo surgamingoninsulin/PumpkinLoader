@@ -16,7 +16,8 @@
 extern "C" {
 #endif
 
-#define PL_API_VERSION 4 /* 2: ChatPrint  3: ReplaceTexture, AddConsoleCommand  4: LoadObject */
+#define PL_API_VERSION 5 /* 2: ChatPrint  3: ReplaceTexture, AddConsoleCommand  4: LoadObject
+                           5: ConstructObject, RegisterComponent */
 
 typedef struct PL_Object PL_Object; /* any UObject (object, class, function, ...) */
 
@@ -107,6 +108,17 @@ typedef struct PL_API {
      * data tables), e.g. /Game/Textures/Quest_Book/Quest_Book_Window.Quest_Book_Window
      * Game thread only (hooks, ticks, commands). Returns null if it doesn't exist. */
     PL_Object* (*LoadObject)(const char* path);
+
+    /* ---- version 5 ---- */
+
+    /* Creates a new object of class cls inside outer (NewObject). name may be null for a unique
+     * automatic name. For a component, pass the actor as outer, then RegisterComponent it.
+     * Game thread only. Returns null on failure. */
+    PL_Object* (*ConstructObject)(PL_Object* cls, PL_Object* outer, const char* name);
+
+    /* Registers a component created with ConstructObject with its actor's world, so it is drawn,
+     * collides and ticks (UActorComponent::RegisterComponent). Returns 0 on success. */
+    int (*RegisterComponent)(PL_Object* component);
 } PL_API;
 
 typedef int (*PL_ModInitFn)(const PL_API* api, const char* modDir);

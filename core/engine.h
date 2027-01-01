@@ -51,7 +51,8 @@ struct Engine {
     FUObjectArray* Objects = nullptr;
     ProcessEventFn ProcessEvent = nullptr;
     StaticFindObjectFn StaticFindObject = nullptr;
-    void* StaticConstructObject = nullptr;  // resolved now, wrapped in F2
+    void* StaticConstructObject = nullptr;  // StaticConstructObject_Internal
+    void* RegisterComponent = nullptr;      // UActorComponent::RegisterComponent (optional)
     void* StaticLoadObject = nullptr;
     void* FNameToString = nullptr;
 };
