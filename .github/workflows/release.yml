@@ -1,17 +1,25 @@
 # Builds PumpkinLoader.exe on GitHub and publishes it as a release:
-#   PumpkinLoader-<loader version>-<game version>.exe   e.g. PumpkinLoader-0.7.3-1.0.6.exe
+#   PumpkinLoader-<loader version>-<game version>.exe   e.g. PumpkinLoader-0.7.6-1.0.6.exe
 #
-# Start it by pushing a tag that matches the VERSION file:   git tag v0.7.3   then   git push origin v0.7.3
-# or by hand: Actions tab > Release > Run workflow.
+# Every push to main that changes a file releases a new version (README/LICENSE/workflow-only
+# pushes don't). The version is the VERSION file: if it already has a release, the last number
+# goes up by one (0.7.5 -> 0.7.6) and that change is committed back, so run `git pull` before
+# your next push. To jump to 0.8.0 yourself, put 0.8.0 in VERSION and push.
+# Also: Actions tab > Release > Run workflow.
 name: Release
 
 on:
   push:
-    tags: ["v*"]
+    branches: [main]
+    paths-ignore: ["**.md", "LICENSE", ".github/**"]
   workflow_dispatch:
 
 permissions:
-  contents: write   # needed to create the release
+  contents: write   # create the release and commit the new version
+
+concurrency:
+  group: release
+  cancel-in-progress: false
 
 env:
   GAME_VERSION: "1.0.6"   # Pumpkin Days version the loader is made for
@@ -22,15 +30,24 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Read loader version
+      - name: Pick the version
         id: ver
-        shell: pwsh
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
-          $v = (Get-Content VERSION -TotalCount 1).Trim()
-          if ("${{ github.ref_type }}" -eq "tag" -and "${{ github.ref_name }}" -ne "v$v") {
-            throw "Tag ${{ github.ref_name }} does not match VERSION ($v). Tag it v$v."
-          }
-          "version=$v" >> $env:GITHUB_OUTPUT
+          v=$(head -n1 VERSION | tr -d '\r[:space:]')
+          [ -n "$v" ] || { echo "VERSION is empty" >&2; exit 1; }
+          bumped=false
+          while gh release view "v$v" >/dev/null 2>&1; do
+            IFS=. read -r a b c <<< "$v"
+            v="$a.${b:-0}.$(( ${c:-0} + 1 ))"
+            bumped=true
+          done
+          if $bumped; then printf '%s\n' "$v" > VERSION; fi
+          echo "Version: $v (raised: $bumped)"
+          echo "version=$v" >> "$GITHUB_OUTPUT"
+          echo "bumped=$bumped" >> "$GITHUB_OUTPUT"
 
       - name: Set up MSVC
         uses: ilammy/msvc-dev-cmd@v1
@@ -52,6 +69,19 @@ jobs:
           Copy-Item build/app/PumpkinLoader.exe "release/$name"
           "name=$name" >> $env:GITHUB_OUTPUT
 
+      - name: Commit the new version
+        id: commit
+        shell: bash
+        run: |
+          if [ "${{ steps.ver.outputs.bumped }}" = "true" ]; then
+            git config user.name "github-actions[bot]"
+            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+            git add VERSION
+            git commit -m "Version ${{ steps.ver.outputs.version }} [skip ci]"
+            git push origin HEAD:main
+          fi
+          echo "sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+
       - uses: actions/upload-artifact@v4
         with:
           name: ${{ steps.out.outputs.name }}
@@ -61,8 +91,10 @@ jobs:
         uses: softprops/action-gh-release@v2
         with:
           tag_name: v${{ steps.ver.outputs.version }}
+          target_commitish: ${{ steps.commit.outputs.sha }}
           name: PumpkinLoader ${{ steps.ver.outputs.version }} (Pumpkin Days ${{ env.GAME_VERSION }})
           files: release/${{ steps.out.outputs.name }}
+          make_latest: true
           body: |
             PumpkinLoader ${{ steps.ver.outputs.version }} for Pumpkin Days ${{ env.GAME_VERSION }}.
             Download ${{ steps.out.outputs.name }}, run it, and press INSTALL.
