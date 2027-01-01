@@ -34,7 +34,7 @@ Add `-nomods` after `%command%` in the launch options to start the plain game.
 |---|---|
 | [PumpkinCamera](https://github.com/surgamingoninsulin/PumpkinCamera) | First-person camera (V) |
 | [PumpkinCheats](https://github.com/surgamingoninsulin/PumpkinCheats) | God mode, fly, noclip, speed |
-| [PumpkinExpanded](https://github.com/surgamingoninsulin/PumpkinExpanded) | Year-round farming, cheaper travel, more quests and dates, faster animals, bigger bags |
+| [PumpkinExpanded](https://github.com/surgamingoninsulin/PumpkinExpanded) | A placeable greenhouse with garden beds for year-round farming (in development) |
 | [PumpkinSkills](https://github.com/surgamingoninsulin/PumpkinSkills) | Skill tree: earn XP, unlock crops and recipes |
 | [PumpkinSteps](https://github.com/surgamingoninsulin/PumpkinSteps) | Footstep sounds that match the ground |
 
