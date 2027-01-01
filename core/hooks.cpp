@@ -95,6 +95,16 @@ void Trace(UObject* self, UObject* function, const char* how) {
     Log("[trace] %s  (%s, on %s)", path.c_str(), how, self ? ue::PathName(self).c_str() : "null");
 }
 
+// The frame of the hook callback that runs right now (nested hooks restore the outer one).
+thread_local uint8_t* t_hookFrame = nullptr;
+constexpr int kFrameOutParms = 0x78;  // FFrame::OutParms (FOutParmRec: Property, PropAddr, Next)
+
+struct FrameScope {
+    uint8_t* saved;
+    explicit FrameScope(uint8_t* f) : saved(t_hookFrame) { t_hookFrame = f; }
+    ~FrameScope() { t_hookFrame = saved; }
+};
+
 void RunHook(FunctionHook* hook, UObject* self, uint8_t* stack, void* result, NativeFn original) {
     void* params = nullptr;
     if (ue::Read<UObject*>(stack, ue::off::FrameNode) == hook->function) {
@@ -103,6 +113,7 @@ void RunHook(FunctionHook* hook, UObject* self, uint8_t* stack, void* result, Na
         hook->warnedNoLocals = true;
         Log("Hook %s: parameters unavailable for this call path (hook still runs).", hook->path.c_str());
     }
+    FrameScope scope(params ? stack : nullptr);
     bool skip = false;
     // Index loops: a callback may add callbacks to this same hook (vector can grow).
     for (size_t i = 0; i < hook->callbacks.size(); ++i)
@@ -118,19 +129,24 @@ void __fastcall CommonThunk(UObject* self, uint8_t* stack, void* result, Functio
     RunHook(hook, self, stack, result, hook->original);
 }
 
-// Every Blueprint function and event runs through ProcessInternal, whichever way it was called
-// (ProcessEvent, Blueprint-to-Blueprint calls, events, RPCs), so script hooks live here.
+FunctionHook* FindScriptHook(UObject* fn) {
+    if (!fn || !g_hookedBits.Test(fn->InternalIndex)) return nullptr;
+    const int n = g_scriptHookCount.load(std::memory_order_acquire);
+    for (int i = 0; i < n; ++i) {
+        FunctionHook* h = g_scriptHooks[i].load(std::memory_order_relaxed);
+        if (h && h->function == fn) return h;
+    }
+    return nullptr;
+}
+
+// Blueprint functions run through ProcessInternal, whichever way they were called
+// (ProcessEvent, Blueprint-to-Blueprint calls, RPCs), so script hooks live here. Blueprint
+// events called through ProcessEvent are the exception: see ProcessEventDetour.
 void __fastcall ProcessInternalDetour(UObject* self, uint8_t* stack, void* result) {
     UObject* fn = ue::Read<UObject*>(stack, ue::off::FrameNode);
     if (fn) {
         if (!g_traceFilter.empty()) Trace(self, fn, "script");
-        if (g_hookedBits.Test(fn->InternalIndex)) {
-            const int n = g_scriptHookCount.load(std::memory_order_acquire);
-            for (int i = 0; i < n; ++i) {
-                FunctionHook* h = g_scriptHooks[i].load(std::memory_order_relaxed);
-                if (h && h->function == fn) return RunHook(h, self, stack, result, g_originalPI);
-            }
-        }
+        if (FunctionHook* h = FindScriptHook(fn)) return RunHook(h, self, stack, result, g_originalPI);
     }
     g_originalPI(self, stack, result);
 }
@@ -235,7 +251,24 @@ void __fastcall ProcessEventDetour(UObject* self, UObject* function, void* param
     for (const Callback& c : *hooks)
         if (c.pre && c.pre(c.user, reinterpret_cast<PL_Object*>(self), reinterpret_cast<PL_Object*>(function), params))
             skip = true;
+
+    // A Blueprint event (an Interact, an OnClicked...) has an EventGraphFunction, and ProcessEvent
+    // jumps straight into that ubergraph, so ProcessInternal never sees the event itself. Its
+    // script hooks run here instead, with the ProcessEvent parameters.
+    FunctionHook* event = nullptr;
+    if (function && ue::Read<void*>(function, ue::off::FunctionEventGraph)) event = FindScriptHook(function);
+    if (event && !skip) {
+        FrameScope scope(nullptr);
+        for (size_t i = 0; i < event->callbacks.size(); ++i)
+            if (const Callback c = event->callbacks[i]; c.pre && c.pre(c.user, reinterpret_cast<PL_Object*>(self), reinterpret_cast<PL_Object*>(function), params))
+                skip = true;
+    }
     if (!skip) g_originalPE(self, function, params);
+    if (event && !skip) {
+        FrameScope scope(nullptr);
+        for (size_t i = 0; i < event->callbacks.size(); ++i)
+            if (const Callback c = event->callbacks[i]; c.post) c.post(c.user, reinterpret_cast<PL_Object*>(self), reinterpret_cast<PL_Object*>(function), params);
+    }
     for (const Callback& c : *hooks)
         if (c.post) c.post(c.user, reinterpret_cast<PL_Object*>(self), reinterpret_cast<PL_Object*>(function), params);
 }
@@ -309,6 +342,20 @@ int AddProcessEventHook(PL_HookFn pre, PL_HookFn post, void* user) {
     next->push_back({pre, post, user});
     g_peHooks.store(std::shared_ptr<const std::vector<Callback>>(std::move(next)), std::memory_order_release);
     return 0;
+}
+
+void* HookParam(const char* name) {
+    uint8_t* frame = t_hookFrame;
+    if (!frame || !name) return nullptr;
+    UObject* fn = ue::Read<UObject*>(frame, ue::off::FrameNode);
+    ue::PropInfo pi;
+    if (!fn || !ue::FindProperty(fn, name, pi)) return nullptr;
+    struct OutRec { UObject* prop; uint8_t* addr; OutRec* next; };
+    int guard = 0;
+    for (auto* r = ue::Read<OutRec*>(frame, kFrameOutParms); r && guard < 64; r = r->next, ++guard)
+        if (r->prop == pi.prop) return r->addr;
+    uint8_t* locals = ue::Read<uint8_t*>(frame, ue::off::FrameLocals);
+    return locals ? locals + pi.offset : nullptr;
 }
 
 int AddFunctionHook(const std::string& path, PL_HookFn pre, PL_HookFn post, void* user) {

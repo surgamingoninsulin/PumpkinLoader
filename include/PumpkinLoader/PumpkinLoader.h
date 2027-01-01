@@ -16,8 +16,8 @@
 extern "C" {
 #endif
 
-#define PL_API_VERSION 5 /* 2: ChatPrint  3: ReplaceTexture, AddConsoleCommand  4: LoadObject
-                           5: ConstructObject, RegisterComponent */
+#define PL_API_VERSION 6 /* 2: ChatPrint  3: ReplaceTexture, AddConsoleCommand  4: LoadObject
+                           5: ConstructObject, RegisterComponent  6: AddDataTableRow, WriteFString, ArrayAdd, GetHookParam */
 
 typedef struct PL_Object PL_Object; /* any UObject (object, class, function, ...) */
 
@@ -119,6 +119,31 @@ typedef struct PL_API {
     /* Registers a component created with ConstructObject with its actor's world, so it is drawn,
      * collides and ticks (UActorComponent::RegisterComponent). Returns 0 on success. */
     int (*RegisterComponent)(PL_Object* component);
+
+    /* ---- version 6 ---- */
+
+    /* Adds a row to a data table (a UDataTable such as
+     *   /Game/Blueprints/Data_Tables/Inventory_Items_Data.Inventory_Items_Data )
+     * and returns its memory: zero-filled, sized for the table's row struct. Fill the fields with
+     * GetPropertyInfo on the row struct (strings with WriteFString). If the row already exists,
+     * returns the existing row unchanged. Game thread only. Returns null on failure. */
+    void* (*AddDataTableRow)(PL_Object* table, const char* rowName);
+
+    /* Sets an Unreal FString (in a row, an object field or a parameter block) to text (UTF-8),
+     * using the game's own memory, so the game can keep and free it. Returns 0 on success. */
+    int (*WriteFString)(void* fstring, const char* text);
+
+    /* Appends count zero-filled elements to an Unreal TArray (data pointer, int num, int max),
+     * using the game's memory. elementSize = bytes per element (8 for an object pointer or FName).
+     * Returns a pointer to the first new element, or null on failure. Game thread only. */
+    void* (*ArrayAdd)(void* tarray, int elementSize, int count);
+
+    /* Only inside a hook callback: the real storage of the running function's parameter `name`.
+     * A Blueprint reference / out parameter (an output such as an array a function fills) lives in
+     * the caller's variable, not in the hook's params block: read or change it here (in a post hook
+     * to change a function's output, in a pre hook to change a by-reference input). Other
+     * parameters give the same address as params + GetParamOffset. NULL outside a hook. */
+    void* (*GetHookParam)(const char* name);
 } PL_API;
 
 typedef int (*PL_ModInitFn)(const PL_API* api, const char* modDir);

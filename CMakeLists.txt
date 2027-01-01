@@ -29,7 +29,7 @@ set_target_properties(proxy PROPERTIES OUTPUT_NAME "xinput1_3")
 add_library(core SHARED
     core/dllmain.cpp core/log.cpp core/scan.cpp core/engine.cpp core/dump.cpp
     core/reflect.cpp core/hooks.cpp core/api.cpp core/mods.cpp core/chat.cpp
-    core/console.cpp core/content.cpp core/texture.cpp core/footsteps.cpp)
+    core/console.cpp core/content.cpp core/texture.cpp core/footsteps.cpp core/datatable.cpp)
 target_compile_options(core PRIVATE /W4 /permissive- /utf-8)
 target_include_directories(core PRIVATE core include third_party)
 target_link_libraries(core PRIVATE minhook)
@@ -132,7 +132,7 @@ configure_file(installer/installer.rc.in "${CMAKE_BINARY_DIR}/installer.rc" @ONL
 add_executable(installer WIN32 installer/installer.cpp installer/settings_form.cpp "${CMAKE_BINARY_DIR}/installer.rc")
 target_compile_options(installer PRIVATE /W4 /permissive- /utf-8)
 target_include_directories(installer PRIVATE installer third_party "${CMAKE_BINARY_DIR}")
-target_link_libraries(installer PRIVATE gdiplus shlwapi ole32 shell32 user32 advapi32 winhttp version)
+target_link_libraries(installer PRIVATE gdiplus shlwapi ole32 oleaut32 shell32 user32 advapi32 winhttp version)
 target_link_options(installer PRIVATE /MANIFEST:NO)
 set_target_properties(installer PROPERTIES OUTPUT_NAME "PumpkinLoader"
     RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/app")  # own folder: PumpkinLoader.dll/.lib live in build/

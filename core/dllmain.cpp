@@ -7,6 +7,7 @@
 #include <string>
 
 #include "console.h"
+#include "chat.h"
 #include "dump.h"
 #include "engine.h"
 #include "hooks.h"
@@ -78,6 +79,7 @@ DWORD WINAPI Main(LPVOID) {
         pl::hooks::SetTraceFilter(t8);
     }
     if (!pl::hooks::Install()) return 0;
+    pl::hooks::RunOnGameThread([] { pl::chat::InstallSlashCommands(); });
 
     // Mods start on the game thread, from inside the first ProcessEvent tick.
     pl::hooks::RunOnGameThread([dir] { pl::mods::LoadAll(dir); });

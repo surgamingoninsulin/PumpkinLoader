@@ -19,6 +19,8 @@
 #include <commctrl.h>
 #include <shlobj.h>
 #include <shobjidl.h>
+#include <exdisp.h>
+#include <shldisp.h>
 #include <tlhelp32.h>
 #include <winhttp.h>
 
@@ -32,6 +34,7 @@ namespace Gdiplus { using std::min; using std::max; }  // gdiplus.h needs min/ma
 #include <deque>
 #include <filesystem>
 #include <fstream>
+#include <functional>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -51,7 +54,7 @@ namespace fs = std::filesystem;
 // "owner/repo" of the GitHub project, e.g. L"someone/PumpkinLoader". Empty = not hosted yet.
 static const wchar_t* kGitHubRepo = L"surgamingoninsulin/PumpkinLoader";
 static const wchar_t* kAuthorGitHub = L"surgamingoninsulin";  // ABOUT ME shows this GitHub profile
-static const wchar_t* kDevDocsUrl = L"";                      // PumpkinLoaderDev website: set it once the site is online
+static const wchar_t* kDevDocsUrl = L"https://surgamingoninsulin.github.io/PumpkinLoaderDev/";  // PumpkinLoaderDev website (GitHub Pages)
 // GET MODS: GitHub repositories with this topic are listed as PumpkinLoader mods. Each needs a
 // mod.json at its root; "LoaderVersion" (lowest PumpkinLoader it works with) and "GameVersion"
 // decide green (works with this setup) or red.
@@ -60,6 +63,9 @@ static const wchar_t* kGameVersion = L"1.0.6";  // Pumpkin Days (final version, 
 static const wchar_t* kAppId = L"618850";  // Pumpkin Days on Steam
 static const wchar_t* kGameExe = L"PumpkinOnline-Win64-Shipping.exe";
 static const float kW = 960.f, kH = 640.f;  // layout size in 96-DPI pixels
+// Purple mod card / row: installed, but a mod it needs (mod.json "Dependencies") is missing or off.
+static const Gdiplus::Color kPurpleTop(255, 234, 220, 250), kPurpleBottom(255, 214, 192, 242),
+    kPurpleEdge(255, 128, 76, 196), kPurpleText(255, 104, 52, 168);
 
 // ---------------------------------------------------------------- state
 enum class State { NotFound, NotInstalled, UpToDate, Different, NeedsSteam };
@@ -88,6 +94,8 @@ struct ModInfo {
     std::wstring repo, branch, loaderVer, gameVer, reason;
     std::wstring instVer;  // version installed now
     std::vector<std::wstring> cfgFiles;  // .ini / .json settings files in the mod folder (not mod.json)
+    std::vector<std::wstring> deps;      // mod.json "Dependencies": mods this one needs (a name, or "owner/Repo")
+    std::wstring missingDeps;            // installed, but these dependencies are not (or are off): purple card
     bool compatible = false, installed = false;
 };
 
@@ -867,8 +875,7 @@ static void DescribeState() {
     case State::NotFound:     SetStatus(L"Pumpkin Days was not found. Press CHANGE FOLDER and pick it."); break;
     case State::NotInstalled: SetStatus(L"Pumpkin Days found. PumpkinLoader " + NewestKnown() + L" is not installed yet."); break;
     case State::UpToDate:
-        SetStatus(L"PumpkinLoader " + (g_installedVer.empty() ? std::wstring(PL_VERSION_W) : g_installedVer) +
-                  L" is installed (the newest) and Steam starts it. Have fun!");
+        SetStatus(L"");  // all fine: nothing to say, so no status bar
         break;
     case State::Different:
         if (!g_installedVer.empty() && VerCmp(g_installedVer, NewestKnown()) < 0)
@@ -943,6 +950,51 @@ static std::wstring QuoteArg(const std::wstring& a) {
     }
     return o + L"\"";
 }
+
+// Starts a program as Explorer's child (IShellDispatch2::ShellExecute on the desktop's shell view),
+// the way a double-click does. False if Explorer is not running.
+static bool StartViaExplorer(const std::wstring& exe, const std::wstring& args) {
+    bool ok = false;
+    IShellWindows* windows = nullptr;
+    if (FAILED(CoCreateInstance(CLSID_ShellWindows, nullptr, CLSCTX_LOCAL_SERVER, IID_PPV_ARGS(&windows)))) return false;
+    VARIANT loc{}, root{};
+    loc.vt = VT_I4; loc.lVal = CSIDL_DESKTOP;
+    root.vt = VT_EMPTY;
+    long hwnd = 0;
+    IDispatch* disp = nullptr;
+    if (SUCCEEDED(windows->FindWindowSW(&loc, &root, SWC_DESKTOP, &hwnd, SWFO_NEEDDISPATCH, &disp)) && disp) {
+        IServiceProvider* sp = nullptr;
+        IShellBrowser* browser = nullptr;
+        IShellView* view = nullptr;
+        IDispatch* bg = nullptr;
+        IShellFolderViewDual* folderView = nullptr;
+        IDispatch* app = nullptr;
+        IShellDispatch2* shell = nullptr;
+        if (SUCCEEDED(disp->QueryInterface(IID_PPV_ARGS(&sp))) &&
+            SUCCEEDED(sp->QueryService(SID_STopLevelBrowser, IID_PPV_ARGS(&browser))) &&
+            SUCCEEDED(browser->QueryActiveShellView(&view)) &&
+            SUCCEEDED(view->GetItemObject(SVGIO_BACKGROUND, IID_PPV_ARGS(&bg))) &&
+            SUCCEEDED(bg->QueryInterface(IID_PPV_ARGS(&folderView))) &&
+            SUCCEEDED(folderView->get_Application(&app)) &&
+            SUCCEEDED(app->QueryInterface(IID_PPV_ARGS(&shell)))) {
+            BSTR file = SysAllocString(exe.c_str());
+            VARIANT vArgs{}, vDir{}, vOp{}, vShow{};
+            vArgs.vt = VT_BSTR; vArgs.bstrVal = SysAllocString(args.c_str());
+            const std::wstring dir = exe.substr(0, exe.find_last_of(L"\\/"));
+            vDir.vt = VT_BSTR; vDir.bstrVal = SysAllocString(dir.c_str());
+            vOp.vt = VT_BSTR; vOp.bstrVal = SysAllocString(L"open");
+            vShow.vt = VT_I4; vShow.lVal = SW_SHOWNORMAL;
+            ok = SUCCEEDED(shell->ShellExecute(file, vArgs, vDir, vOp, vShow));
+            SysFreeString(file);
+            VariantClear(&vArgs); VariantClear(&vDir); VariantClear(&vOp);
+        }
+        for (IUnknown* u : std::initializer_list<IUnknown*>{shell, app, folderView, bg, view, browser, sp, disp})
+            if (u) u->Release();
+    }
+    windows->Release();
+    return ok;
+}
+
 static bool InjectDll(HANDLE proc, const std::wstring& dll, std::wstring& err) {
     size_t bytes = (dll.size() + 1) * sizeof(wchar_t);
     void* mem = VirtualAllocEx(proc, nullptr, bytes, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
@@ -1116,6 +1168,19 @@ static void SubmitInput() {
 }
 
 // ---------------------------------------------------------------- mods
+// mod.json "Dependencies": ["PumpkinCamera", "someone/TheirMod"]. A plain name is a mod from GET MODS
+// (the GitHub topic list) or an installed mod; "owner/Repo" is a GitHub repository.
+static std::vector<std::wstring> ReadDeps(const nlohmann::json& j) {
+    std::vector<std::wstring> out;
+    if (j.contains("Dependencies") && j["Dependencies"].is_array())
+        for (const auto& d : j["Dependencies"])
+            if (d.is_string() && !d.get<std::string>().empty()) out.push_back(Utf8ToWide(d.get<std::string>()));
+    return out;
+}
+static std::wstring DepName(const std::wstring& d) {  // "owner/Repo" -> "Repo"
+    size_t k = d.find(L'/');
+    return k == std::wstring::npos ? d : d.substr(k + 1);
+}
 static ModInfo ReadMod(const fs::path& dir) {
     ModInfo m;
     m.folder = dir.filename().wstring();
@@ -1135,6 +1200,7 @@ static ModInfo ReadMod(const fs::path& dir) {
     m.lua = !str("Lua").empty();
     if (j.contains("Enabled") && j["Enabled"].is_boolean()) m.enabled = j["Enabled"].get<bool>();
     if (j.contains("LoadOrder") && j["LoadOrder"].is_number_integer()) m.loadOrder = j["LoadOrder"].get<int>();
+    m.deps = ReadDeps(j);
     return m;
 }
 static std::vector<ModInfo> ScanMods(const std::wstring& dir) {
@@ -1297,10 +1363,9 @@ static std::wstring ApplyGameData(bool off) {
     { std::ofstream bf(baseFile, std::ios::binary | std::ios::trunc); bf << base; }
     { std::ofstream rf(ours / L"_made_by_PumpkinLoader.txt", std::ios::binary | std::ios::trunc); rf << report; }
     WriteSelector(lines, WideToUtf8(kDataProfile));
-    std::wstring note = L"Pumpkin Days is starting with PumpkinLoader (" + std::to_wstring(written) + L" game data table" +
-                        (written == 1 ? L"" : L"s") + L" from " + std::to_wstring(mods.size()) + L" mod" + (mods.size() == 1 ? L"" : L"s") + L")...";
-    if (!bad.empty()) note += L" " + std::to_wstring(bad.size()) + L" file(s) skipped: not valid JSON.";
-    return note;
+    (void)written;  // the console says the game started; only problems are worth a line
+    if (bad.empty()) return L"";
+    return std::to_wstring(bad.size()) + L" game data file(s) of the mods skipped: not valid JSON.";
 }
 
 static std::vector<std::wstring> ConfigFiles(const std::wstring& dir) {
@@ -1316,9 +1381,34 @@ static std::vector<std::wstring> ConfigFiles(const std::wstring& dir) {
     std::sort(out.begin(), out.end(), [](const std::wstring& a, const std::wstring& b) { return _wcsicmp(a.c_str(), b.c_str()) < 0; });
     return out;
 }
+// An installed mod whose dependencies are not installed (or are off) does not load: the loader
+// skips it. Also checks the dependencies of those dependencies.
+static const ModInfo* FindInstalled(const std::vector<ModInfo>& mods, const std::wstring& dep) {
+    std::wstring n = DepName(dep);
+    for (const auto& m : mods)
+        if (_wcsicmp(m.name.c_str(), n.c_str()) == 0 || _wcsicmp(m.folder.c_str(), n.c_str()) == 0) return &m;
+    return nullptr;
+}
+static void MarkMissingDeps(std::vector<ModInfo>& mods) {
+    for (auto& m : mods) m.missingDeps.clear();
+    for (bool changed = true; changed;) {
+        changed = false;
+        for (auto& m : mods) {
+            if (!m.missingDeps.empty()) continue;
+            for (const auto& d : m.deps) {
+                const ModInfo* o = FindInstalled(mods, d);
+                if (o && o->enabled && o->missingDeps.empty()) continue;
+                m.missingDeps = DepName(d) + (!o ? L"" : !o->enabled ? L" (off)" : L" (needs a mod too)");
+                changed = true;
+                break;
+            }
+        }
+    }
+}
 static void Rescan() {
     g_on = IsGameDir(g_game) ? ScanMods(ModsDir()) : std::vector<ModInfo>{};
     for (auto& m : g_on) m.cfgFiles = ConfigFiles(ModsDir() + L"\\" + m.folder);
+    MarkMissingDeps(g_on);
     std::lock_guard<std::mutex> lk(g_mu);
     if (g_webReady) {
         g_web.swap(g_webPending);
@@ -1330,6 +1420,7 @@ static void Rescan() {
             if (_wcsicmp(m.name.c_str(), w.name.c_str()) == 0 || _wcsicmp(m.folder.c_str(), w.folder.c_str()) == 0) {
                 w.installed = true;
                 w.instVer = m.version;
+                w.missingDeps = m.missingDeps;
             }
     }
 }
@@ -1416,6 +1507,13 @@ static void DoAddMod() {
     fs::copy(root, target, fs::copy_options::recursive, ec);
     if (!tmp.empty()) fs::remove_all(tmp, ec);
     if (ec) { SetStatus(L"Could not copy the mod: " + Utf8ToWide(ec.message())); return; }
+    std::vector<ModInfo> now = ScanMods(ModsDir());
+    MarkMissingDeps(now);
+    for (const auto& m : now)
+        if (_wcsicmp(m.folder.c_str(), folder.c_str()) == 0 && !m.missingDeps.empty() && g_addFolder.empty()) {
+            SetStatus(m.name + L" added, but it needs " + m.missingDeps + L": get it in GET MODS (the purple one does not load until then)." + note);
+            return;
+        }
     SetStatus(ReadMod(target).name + L" added! It loads from the next game start." + note);
 }
 
@@ -1518,6 +1616,7 @@ static void DoFetchWeb() {
                         m.gameVer = str("GameVersion");
                         m.dll = !str("Dll").empty();
                         m.lua = !str("Lua").empty();
+                        m.deps = ReadDeps(d);
                     } else m.noManifest = true;
                 } else m.noManifest = true;
                 if (m.noManifest) m.reason = L"no mod.json in the repository";
@@ -1543,8 +1642,7 @@ static void DoFetchWeb() {
     SetStatus(msg.empty() ? L"Found mods on GitHub. Green = works with PumpkinLoader " + std::wstring(PL_VERSION_W) + L" and Pumpkin Days " + kGameVersion + L"." : msg);
 }
 
-static void DoInstallWeb() {
-    const ModInfo m = g_webPick;
+static bool InstallWebOne(const ModInfo& m) {
     SetStatus(L"Getting the latest " + m.name + L" from GitHub...");
     std::wstring url;
     std::string body;
@@ -1558,7 +1656,7 @@ static void DoInstallWeb() {
     }
     if (url.empty()) url = L"https://api.github.com/repos/" + m.repo + L"/zipball/" + m.branch;  // the repository itself
     std::string zip;
-    if (!HttpGet(url, zip)) { SetStatus(L"Could not download " + m.name + L" from GitHub."); return; }
+    if (!HttpGet(url, zip)) { SetStatus(L"Could not download " + m.name + L" from GitHub."); return false; }
     wchar_t t[MAX_PATH];
     GetTempPathW(MAX_PATH, t);
     std::wstring file = std::wstring(t) + L"PumpkinLoaderDownload_" + Stamp() + L".zip";
@@ -1571,6 +1669,93 @@ static void DoInstallWeb() {
     DoAddMod();
     g_addFolder.clear();
     DeleteFileW(file.c_str());
+    return Exists(ModsDir() + L"\\" + m.folder + L"\\mod.json");
+}
+
+// Turns a mod on ("Enabled": true in its mod.json) if it was off.
+static void EnableMod(const std::wstring& folder) {
+    fs::path p = fs::path(ModsDir()) / folder / L"mod.json";
+    nlohmann::json j;
+    {
+        std::ifstream f(p, std::ios::binary);
+        if (!f) return;
+        j = nlohmann::json::parse(f, nullptr, false, true);
+    }
+    if (!j.is_object() || !j.contains("Enabled") || !j["Enabled"].is_boolean() || j["Enabled"].get<bool>()) return;
+    j["Enabled"] = true;
+    std::ofstream o(p, std::ios::binary | std::ios::trunc);
+    o << j.dump(2) << "\n";
+}
+
+// A dependency from GitHub: a mod of the GET MODS list (by name or repository name), else the
+// repository "owner/Repo" itself (its mod.json on the default branch).
+static bool ResolveWebDep(const std::wstring& dep, ModInfo& out) {
+    const std::wstring n = DepName(dep);
+    {
+        std::lock_guard<std::mutex> lk(g_mu);
+        for (const auto& w : g_web)
+            if (_wcsicmp(w.name.c_str(), n.c_str()) == 0 || _wcsicmp(w.folder.c_str(), n.c_str()) == 0 ||
+                _wcsicmp(w.repo.c_str(), dep.c_str()) == 0) { out = w; return !w.noManifest; }
+    }
+    if (dep.find(L'/') == std::wstring::npos) return false;
+    std::string body, mj;
+    if (!HttpGet(L"https://api.github.com/repos/" + dep, body)) return false;
+    nlohmann::json r = nlohmann::json::parse(body, nullptr, false);
+    if (!r.is_object()) return false;
+    out = ModInfo{};
+    out.repo = Utf8ToWide(r.value("full_name", ""));
+    out.branch = Utf8ToWide(r.value("default_branch", "main"));
+    out.folder = out.name = Utf8ToWide(r.value("name", ""));
+    if (out.repo.empty() || !HttpGet(L"https://raw.githubusercontent.com/" + out.repo + L"/" + out.branch + L"/mod.json", mj)) return false;
+    nlohmann::json d = nlohmann::json::parse(mj, nullptr, false, true);
+    if (!d.is_object()) return false;
+    if (d.contains("Name") && d["Name"].is_string()) out.name = Utf8ToWide(d["Name"].get<std::string>());
+    out.deps = ReadDeps(d);
+    return true;
+}
+
+// INSTALL in GET MODS: the mod and everything it needs. Dependencies (and theirs, and so on) come
+// from GitHub when they are not installed yet, are installed first, and every one of them is turned on.
+static void DoInstallWeb() {
+    const ModInfo pick = g_webPick;
+    const std::vector<ModInfo> installed = ScanMods(ModsDir());
+    std::vector<ModInfo> order;          // to download, dependencies first
+    std::vector<std::wstring> seen, enable, notFound;
+    std::function<void(const ModInfo&, bool)> visit = [&](const ModInfo& m, bool download) {
+        std::wstring key = DepName(m.folder.empty() ? m.name : m.folder);
+        for (auto& c : key) c = (wchar_t)towlower(c);
+        if (std::find(seen.begin(), seen.end(), key) != seen.end()) return;
+        seen.push_back(key);
+        for (const auto& d : m.deps) {
+            if (const ModInfo* have = FindInstalled(installed, d)) {
+                enable.push_back(have->folder);
+                visit(*have, false);  // installed already: still check what it needs
+                continue;
+            }
+            ModInfo web;
+            SetStatus(L"Looking up " + DepName(d) + L" (needed by " + m.name + L")...");
+            if (ResolveWebDep(d, web)) visit(web, true);
+            else notFound.push_back(DepName(d));
+        }
+        if (download) order.push_back(m);
+    };
+    visit(pick, true);
+    std::wstring failed;
+    for (const auto& m : order) {
+        if (!InstallWebOne(m)) { failed += (failed.empty() ? L"" : L", ") + m.name; continue; }
+        enable.push_back(m.folder);
+    }
+    for (const auto& f : enable) EnableMod(f);
+    std::wstring deps;
+    for (const auto& m : order)
+        if (&m != &order.back()) deps += (deps.empty() ? L"" : L", ") + m.name;
+    if (!failed.empty()) SetStatus(L"Could not install " + failed + L". Press INSTALL to try again.");
+    else if (!notFound.empty()) {
+        std::wstring nf;
+        for (const auto& n : notFound) nf += (nf.empty() ? L"" : L", ") + n;
+        SetStatus(pick.name + L" installed, but it needs " + nf + L", which is not on GitHub. Its card stays purple until you add it.");
+    } else if (!deps.empty())
+        SetStatus(pick.name + L" installed, with what it needs: " + deps + L". All are on and load from the next game start.");
 }
 
 // ---------------------------------------------------------------- dialogs / shell
@@ -1947,44 +2132,67 @@ static void DrawWebPage(Graphics& g) {
             SolidBrush sb(Color(50, 40, 20, 10));
             g.FillPath(&sb, &sh);
         }
+        // green = works, red = not compatible, purple = installed but a mod it needs is missing
+        const bool purple = m.installed && !m.missingDeps.empty();
         LinearGradientBrush fill(PointF(0, c.Y), PointF(0, c.GetBottom()),
-                                 m.compatible ? Color(255, 222, 244, 204) : Color(255, 252, 218, 208),
-                                 m.compatible ? Color(255, 196, 230, 172) : Color(255, 240, 190, 178));
+                                 purple ? kPurpleTop : m.compatible ? Color(255, 222, 244, 204) : Color(255, 252, 218, 208),
+                                 purple ? kPurpleBottom : m.compatible ? Color(255, 196, 230, 172) : Color(255, 240, 190, 178));
         g.FillPath(&fill, &cp);
-        Pen edge(m.compatible ? Color(255, 92, 160, 56) : Color(255, 196, 64, 48), 3.f);
+        Pen edge(purple ? kPurpleEdge : m.compatible ? Color(255, 92, 160, 56) : Color(255, 196, 64, 48), 3.f);
         g.DrawPath(&edge, &cp);
         float right = c.GetRight() - 10;
         Badge(g, right, c.Y + 10, m.compatible ? L"WORKS" : L"NOT COMPATIBLE", m.compatible ? Color(255, 76, 150, 46) : Color(255, 190, 56, 40));
         if (m.installed) Badge(g, right, c.Y + 10, L"INSTALLED", Color(255, 120, 100, 80));
+        if (purple) Badge(g, right, c.Y + 10, L"NEEDS A MOD", kPurpleEdge);
         if (m.lua) Badge(g, right, c.Y + 10, L"LUA", Color(255, 60, 110, 170));
         if (m.dll) Badge(g, right, c.Y + 10, L"DLL", Color(255, 170, 70, 50));
-        Text(g, m.name, g_family, 21.f, RectF(c.X + 12, c.Y + 6, right - c.X - 14, 28), Color(255, 92, 44, 34), Color(0, 0, 0, 0), 0,
-             StringAlignmentNear);
+        {   // title: shrink the font until the whole name fits next to the badges
+            const float tw = right - c.X - 14;
+            float size = 21.f;
+            for (; size > 12.f; size -= 0.5f) {
+                Font f(g_family, size, FontStyleRegular, UnitPixel);
+                RectF b;
+                g.MeasureString(m.name.c_str(), -1, &f, PointF(0, 0), &b);
+                if (b.Width <= tw) break;
+            }
+            Text(g, m.name, g_family, size, RectF(c.X + 12, c.Y + 6, tw, 28), Color(255, 92, 44, 34), Color(0, 0, 0, 0), 0,
+                 StringAlignmentNear);
+        }
         std::wstring meta = m.version.empty() ? L"" : L"v" + m.version;
         if (!m.author.empty()) meta += (meta.empty() ? L"by " : L"  \u00B7  by ") + m.author;
         meta += (meta.empty() ? L"" : L"  \u00B7  ") + std::wstring(L"github.com/") + m.repo;
         Text(g, meta, g_uiFamily.get(), 11.5f, RectF(c.X + 12, c.Y + 36, c.Width - 24, 16), Color(255, 128, 88, 66), Color(0, 0, 0, 0), 0,
              StringAlignmentNear);
-        {   // description, up to two lines
-            Font f(g_uiFamily.get(), 12.f, FontStyleRegular, UnitPixel);
+        {   // description: only whole lines (two when they fit), cut at a word with "..."
+            Font f(g_uiFamily.get(), 11.5f, FontStyleRegular, UnitPixel);
             StringFormat sf;
+            sf.SetFormatFlags(StringFormatFlagsLineLimit);
             sf.SetTrimming(StringTrimmingEllipsisWord);
             SolidBrush tb(Color(255, 100, 60, 44));
             std::wstring d = m.desc.empty() ? L"(no description)" : m.desc;
-            g.DrawString(d.c_str(), -1, &f, RectF(c.X + 12, c.Y + 54, c.Width - 24, c.GetBottom() - 44 - (c.Y + 54)), &sf, &tb);
+            const float line = f.GetHeight(&g);
+            float h = c.GetBottom() - 36 - (c.Y + 54);
+            h = (std::max)(line, std::floor(h / line) * line + 1);
+            g.DrawString(d.c_str(), -1, &f, RectF(c.X + 12, c.Y + 54, c.Width - 24, h), &sf, &tb);
         }
         std::wstring req = m.compatible ? L"\u2714 PumpkinLoader " + m.loaderVer + L"+" + (m.gameVer.empty() ? L"" : L"  \u00B7  game " + m.gameVer)
                                         : L"\u2716 " + m.reason;
         if (m.installed && !m.instVer.empty()) req += L"  \u00B7  you have v" + m.instVer;
+        if (purple) req = L"\u2716 needs " + m.missingDeps + L": press " + (VerCmp(m.version, m.instVer) > 0 ? L"Update" : L"Reinstall") + L" to get it";
+        else if (!m.deps.empty()) {
+            std::wstring d;
+            for (const auto& x : m.deps) d += (d.empty() ? L"" : L", ") + DepName(x);
+            req += L"  \u00B7  + " + d;
+        }
         Text(g, req, g_uiFamily.get(), 12.f, RectF(c.X + 12, c.GetBottom() - 38, c.Width - 136, 30),
-             m.compatible ? Color(255, 56, 120, 36) : Color(255, 170, 44, 30), Color(0, 0, 0, 0), 0, StringAlignmentNear, FontStyleBold);
+             purple ? kPurpleText : m.compatible ? Color(255, 56, 120, 36) : Color(255, 170, 44, 30), Color(0, 0, 0, 0), 0, StringAlignmentNear, FontStyleBold);
     }
     float py = CardArea().GetBottom() + 8;
     Text(g, L"Page " + std::to_wstring(g_webPage + 1) + L" of " + std::to_wstring(WebPages()) + L"  \u00B7  " +
                 std::to_wstring(list.size()) + (list.size() == 1 ? L" mod" : L" mods"),
          g_family, 18.f, RectF(190, py, 580, 30), Color(255, 92, 44, 34));
     Text(g, std::wstring(L"Your PumpkinLoader ") + PL_VERSION_W + L"  \u00B7  Pumpkin Days " + kGameVersion +
-            L"  \u00B7  green = works with these, red = not compatible",
+            L"  \u00B7  green = works, red = not compatible, purple = needs a mod",
          g_uiFamily.get(), 12.5f, RectF(60, 491 + DY(), 840, 20), Color(255, 255, 246, 226), Color(170, 70, 35, 20), 2.5f);
     Text(g, std::wstring(L"Mods are found on GitHub by the topic \"") + kModTopic + L"\". Only install mods you trust.",
          g_uiFamily.get(), 12.5f, RectF(60, 510 + DY(), 840, 20), Color(255, 255, 246, 226), Color(170, 70, 35, 20), 2.5f,
@@ -2010,13 +2218,19 @@ static void DrawModsPage(Graphics& g) {
         const ModInfo& m = mods[i];
         GraphicsPath rp;
         RoundRect(rp, row, 8);
-        SolidBrush rb(i % 2 ? Color(255, 246, 216, 186) : Color(255, 250, 234, 212));
+        const bool purple = !m.missingDeps.empty();  // a mod it needs is missing: the loader skips it
+        SolidBrush rb(purple ? kPurpleTop : i % 2 ? Color(255, 246, 216, 186) : Color(255, 250, 234, 212));
         g.FillPath(&rb, &rp);
+        if (purple) {
+            Pen pe(kPurpleEdge, 2.f);
+            g.DrawPath(&pe, &rp);
+        }
         // name + small line (version, author, description)
         std::wstring name = m.name + (m.enabled ? L"" : L"  (off in mod.json)");
         float textRight = row.GetRight() - (!m.cfgFiles.empty() ? 260 : 140);
         float right = textRight;
         if (m.noManifest) Badge(g, right, row.Y + 6, L"NO MOD.JSON", Color(255, 150, 150, 150));
+        if (purple) Badge(g, right, row.Y + 6, (L"NEEDS " + DepName(m.missingDeps.substr(0, m.missingDeps.find(L' ')))).c_str(), kPurpleEdge);
         if (m.content) Badge(g, right, row.Y + 6, L"CONTENT", Color(255, 92, 150, 60));
         if (m.lua) Badge(g, right, row.Y + 6, L"LUA", Color(255, 60, 110, 170));
         if (m.dll) Badge(g, right, row.Y + 6, L"DLL", Color(255, 170, 70, 50));
@@ -2392,6 +2606,10 @@ static void Paint(HDC hdc) {
         }
         Text(g, L"MOD LOADER  v" PL_VERSION_W, g_family, 26.f, RectF(0, 254 + DY() / 2, kW, 34), Color(255, 255, 246, 226),
              Color(255, 92, 44, 34), 5.f);
+        // the game folder, under CHANGE FOLDER / EXIT (the button that changes it)
+        std::wstring where = IsGameDir(g_game) ? L"Game folder:  " + g_game : L"Game folder: not found";
+        Text(g, where, g_uiFamily.get(), 13.f, RectF(160, 506 + DY() / 2, kW - 320, 22), Color(255, 255, 240, 215),
+             Color(200, 60, 28, 12), 2.5f);
     } else if (g_page == Page::Mods) {
         DrawModsPage(g);
     } else if (g_page == Page::Edit) {
@@ -2403,32 +2621,15 @@ static void Paint(HDC hdc) {
     }
     for (auto& b : g_buttons) DrawButton(g, b);
 
-    // status panel
-    Panel(g, RectF(60, 546 + DY(), 840, 44));
+    // status panel: only when there is something to say
     std::wstring st = GetStatus();
+    if (!st.empty()) {
+    Panel(g, RectF(60, 546 + DY(), 840, 44));
     if (g_busy) {
         static const wchar_t* dots[] = {L"", L".", L"..", L"..."};
         if (st.size() > 3 && st.compare(st.size() - 3, 3, L"...") == 0) st = st.substr(0, st.size() - 3) + dots[(GetTickCount64() / 350) % 4];
     }
-    Text(g, st, g_family, 18.f, RectF(76, 547 + DY(), 808, 26), Color(255, 92, 44, 34), Color(0, 0, 0, 0), 0, StringAlignmentNear);
-    std::wstring where = IsGameDir(g_game) ? L"Game: " + g_game : L"Game: not found";
-    Text(g, where, g_uiFamily.get(), 12.f, RectF(76, 570 + DY(), 808, 18), Color(255, 120, 80, 60), Color(0, 0, 0, 0), 0,
-         StringAlignmentNear);
-    {  // disclaimer: only in the space right of the bottom buttons, never behind one
-        float left = 60;
-        for (const auto& b : g_buttons)
-            if (b.r.Y >= 590 + DY()) left = (std::max)(left, b.r.X + b.r.Width);
-        float w = 900 - (left + 12);
-        Color fill(220, 255, 240, 220), edge(120, 50, 25, 15);
-        if (w >= 340)
-            Text(g, L"Fan-made, not affiliated with the Pumpkin Days developers.", g_uiFamily.get(), 11.5f,
-                 RectF(900 - w, 598 + DY(), w, 30), fill, edge, 2.f, StringAlignmentFar);
-        else if (w >= 180) {
-            Text(g, L"Fan-made, not affiliated with", g_uiFamily.get(), 10.5f, RectF(900 - w, 598 + DY(), w, 15), fill, edge, 2.f,
-                 StringAlignmentFar);
-            Text(g, L"the Pumpkin Days developers.", g_uiFamily.get(), 10.5f, RectF(900 - w, 613 + DY(), w, 15), fill, edge, 2.f,
-                 StringAlignmentFar);
-        }
+    Text(g, st, g_family, 18.f, RectF(76, 546 + DY(), 808, 44), Color(255, 92, 44, 34), Color(0, 0, 0, 0), 0, StringAlignmentNear);
     }
 
     Graphics out(hdc);
@@ -2813,10 +3014,29 @@ static LRESULT CALLBACK WndProc(HWND h, UINT m, WPARAM wp, LPARAM lp) {
         }
         if (g_busy) InvalidateRect(h, nullptr, FALSE);
         return 0;
-    case WM_APP_GAMEEXIT:
+    case WM_APP_GAMEEXIT: {
+        // Steam counts the game as running while this process (the one it started) runs, so this one
+        // must end. A fresh PumpkinLoader takes this window's place on the main page (WM_PL_HANDOVER).
         SetStatus(L"Pumpkin Days closed.");
-        SetTimer(h, 2, 1500, nullptr);  // close too, so Steam sees the game as stopped
+        std::wstring cmd = QuoteArg(SelfPath()) + L" /aftergame";
+        if (IsGameDir(g_game)) cmd += L" /game " + QuoteArg(g_game);
+        // Started by Explorer, so it is not part of the process tree Steam watches (Steam keeps
+        // showing "running" while any process of that tree lives, breakaway or not).
+        std::wstring args = L"/aftergame";
+        if (IsGameDir(g_game)) args += L" /game " + QuoteArg(g_game);
+        if (StartViaExplorer(SelfPath(), args)) {
+            SetTimer(h, 2, 10000, nullptr);  // fallback: close anyway
+            return 0;
+        }
+        STARTUPINFOW si{sizeof(si)};
+        PROCESS_INFORMATION pi{};
+        bool started = CreateProcessW(SelfPath().c_str(), cmd.data(), nullptr, nullptr, FALSE,
+                                      CREATE_BREAKAWAY_FROM_JOB, nullptr, nullptr, &si, &pi) ||
+                       CreateProcessW(SelfPath().c_str(), cmd.data(), nullptr, nullptr, FALSE, 0, nullptr, nullptr, &si, &pi);
+        if (started) { CloseHandle(pi.hThread); CloseHandle(pi.hProcess); }
+        SetTimer(h, 2, started ? 10000 : 1500, nullptr);  // fallback: close anyway
         return 0;
+    }
     case WM_APP_ABOUT:
         if (wp) {
             std::string data;
@@ -2855,7 +3075,7 @@ static LRESULT CALLBACK WndProc(HWND h, UINT m, WPARAM wp, LPARAM lp) {
     case WM_CLOSE:
         if (g_shell && g_gameProc && WaitForSingleObject(g_gameProc, 0) == WAIT_TIMEOUT) {
             ShowWindow(h, SW_MINIMIZE);  // Steam counts the game as running while we run
-            SetStatus(L"PumpkinLoader stays open while the game runs and closes by itself when you quit the game.");
+            SetStatus(L"PumpkinLoader stays open while the game runs and goes back to its main page when you quit the game.");
             return 0;
         }
         if (g_busy && MessageBoxW(h, L"Still working. Close anyway?", L"PumpkinLoader", MB_YESNO | MB_ICONWARNING) != IDYES) return 0;
@@ -2864,7 +3084,7 @@ static LRESULT CALLBACK WndProc(HWND h, UINT m, WPARAM wp, LPARAM lp) {
     case WM_DESTROY: PostQuitMessage((int)g_gameExit); return 0;
     }
     if (m == WM_PL_HANDOVER && m != 0) {
-        if (g_shell) return 0;  // the window holding the game never hands over
+        if (g_shell && g_gameProc && WaitForSingleObject(g_gameProc, 0) == WAIT_TIMEOUT) return 0;  // never while the game runs
         ShowWindow(h, SW_HIDE);
         DestroyWindow(h);
         return 0;
@@ -2974,7 +3194,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int show) {
     if (StartGameFromSteam(shellProblem)) {
         g_state = Detect();
         GoPage(Page::Console);
-        SetStatus(shellProblem.empty() ? L"Pumpkin Days is starting with PumpkinLoader..." : shellProblem);
+        SetStatus(shellProblem);  // empty = all fine: the console page then shows no status bar
         SetTimer(g_hwnd, 1, 120, nullptr);
         // LAUNCH GAME in an open PumpkinLoader window: open exactly where it is (same size, maximized
         // or not) and close it, so it looks like one window that switched to the console
@@ -3006,13 +3226,14 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int show) {
     }
 
     // PumpkinLoader.exe /game "<folder>" picks the folder instead of asking Steam; /mods opens MANAGE MODS
-    bool startMods = false;
+    bool startMods = false, afterGame = false;
     int argc = 0;
     LPWSTR* argv = CommandLineToArgvW(GetCommandLineW(), &argc);
     for (int i = 1; argv && i < argc; ++i) {
         if ((_wcsicmp(argv[i], L"/game") == 0 || _wcsicmp(argv[i], L"-game") == 0) && i + 1 < argc) g_game = NormalizeGameDir(argv[++i]);
         else if (_wcsicmp(argv[i], L"/mods") == 0 || _wcsicmp(argv[i], L"-mods") == 0) startMods = true;
         else if (_wcsicmp(argv[i], L"/console") == 0 || _wcsicmp(argv[i], L"-console") == 0) g_gotoConsole = true;
+        else if (_wcsicmp(argv[i], L"/aftergame") == 0) afterGame = true;
         else if ((_wcsicmp(argv[i], L"/addmod") == 0 || _wcsicmp(argv[i], L"-addmod") == 0) && i + 1 < argc) g_addPath = argv[++i];
     }
     if (argv) LocalFree(argv);
@@ -3025,7 +3246,23 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int show) {
     if (!g_addPath.empty() && IsGameDir(g_game)) RunTask(DoAddMod);  // PumpkinLoader.exe /addmod "<mod.zip>"
     CheckGitHub();
     SetTimer(g_hwnd, 1, 120, nullptr);
+    HWND prev = nullptr;  // after the game: the window that held it (same place and size), closed below
+    if (afterGame) {
+        for (HWND c = nullptr; (c = FindWindowExW(nullptr, c, kWndClass, nullptr)) != nullptr;)
+            if (c != g_hwnd && IsWindowVisible(c)) { prev = c; break; }
+        WINDOWPLACEMENT wp{sizeof(wp)};
+        if (prev && GetWindowPlacement(prev, &wp)) {
+            if (wp.showCmd == SW_SHOWMINIMIZED || wp.showCmd == SW_MINIMIZE) wp.showCmd = SW_SHOWNORMAL;
+            show = (int)wp.showCmd;
+            wp.showCmd = SW_HIDE;
+            SetWindowPlacement(g_hwnd, &wp);
+        }
+    }
     ShowWindow(g_hwnd, show);
+    if (prev) {
+        SetForegroundWindow(g_hwnd);
+        PostMessageW(prev, WM_PL_HANDOVER, 0, 0);
+    }
     UpdateWindow(g_hwnd);
 
     MSG msg;

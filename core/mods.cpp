@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <filesystem>
 #include <fstream>
+#include <functional>
 #include <vector>
 
 #include "api.h"
@@ -22,7 +23,11 @@ struct ModInfo {
     std::string name, version, author, dll, lua;
     int loadOrder = 0;
     bool enabled = true;
+    std::vector<std::string> deps;  // "Dependencies": names of mods this one needs ("owner/Repo" -> "Repo")
+    std::string missing;            // set when a dependency is missing or disabled: the mod is not loaded
 };
+
+bool SameName(const std::string& a, const std::string& b) { return _stricmp(a.c_str(), b.c_str()) == 0; }
 
 std::vector<ModInfo> g_mods;  // for Describe(); game thread
 
@@ -48,6 +53,12 @@ bool ReadManifest(const fs::path& dir, ModInfo& out) {
     out.lua = j.value("Lua", "");
     out.loadOrder = j.value("LoadOrder", 0);
     out.enabled = j.value("Enabled", true);
+    if (j.contains("Dependencies") && j["Dependencies"].is_array())
+        for (const auto& d : j["Dependencies"])
+            if (d.is_string() && !d.get<std::string>().empty()) {
+                std::string n = d.get<std::string>();
+                out.deps.push_back(n.substr(n.find('/') == std::string::npos ? 0 : n.find('/') + 1));
+            }
     } catch (const std::exception& e) {
         Log("  %s: ERROR in mod.json: %s - skipped", Utf8(dir.filename()).c_str(), e.what());
         return false;
@@ -118,10 +129,49 @@ void LoadAll(const std::wstring& loaderDir) {
     std::sort(mods.begin(), mods.end(), [](const ModInfo& a, const ModInfo& b) {
         return a.loadOrder != b.loadOrder ? a.loadOrder < b.loadOrder : a.name < b.name;
     });
+    // Dependencies: a mod loads only when every mod it needs is installed and enabled (checked
+    // again until nothing changes, so a missing dependency of a dependency counts too), and after them.
+    auto find = [&](const std::string& n) -> ModInfo* {
+        for (ModInfo& o : mods)
+            if (SameName(o.name, n) || SameName(Utf8(o.dir.filename()), n)) return &o;
+        return nullptr;
+    };
+    for (bool changed = true; changed;) {
+        changed = false;
+        for (ModInfo& m : mods) {
+            if (!m.enabled || !m.missing.empty()) continue;
+            for (const std::string& d : m.deps) {
+                ModInfo* o = find(d);
+                if (o && o->enabled && o->missing.empty()) continue;
+                m.missing = d + (!o ? " is not installed" : !o->enabled ? " is disabled" : " cannot load");
+                changed = true;
+                break;
+            }
+        }
+    }
+    std::vector<ModInfo> ordered;
+    std::vector<const ModInfo*> visiting;
+    std::function<void(ModInfo&)> place = [&](ModInfo& m) {
+        for (const ModInfo& o : ordered)
+            if (&o == &m || SameName(o.name, m.name)) return;
+        if (std::find(visiting.begin(), visiting.end(), &m) != visiting.end()) return;  // a loop: keep the order
+        visiting.push_back(&m);
+        for (const std::string& d : m.deps)
+            if (ModInfo* o = find(d)) place(*o);
+        visiting.pop_back();
+        ordered.push_back(m);
+    };
+    for (ModInfo& m : mods) place(m);
+    mods = std::move(ordered);
     Log("Loading mods (%zu found):", mods.size());
     for (const ModInfo& m : mods) {
         if (!m.enabled) {
             Log("  %s: disabled in mod.json", m.name.c_str());
+            continue;
+        }
+        if (!m.missing.empty()) {
+            Log("  %s: WARNING not loaded - it needs %s (get it in PumpkinLoader.exe > MANAGE MODS > GET MODS)",
+                m.name.c_str(), m.missing.c_str());
             continue;
         }
         if (!m.dll.empty()) LoadCpp(m);
@@ -145,7 +195,8 @@ std::vector<std::string> Describe() {
         if (!m.lua.empty()) parts += "Lua ";
         if (m.hasContent) parts += "content ";
         if (m.hasGameData) parts += "game-data ";
-        out.push_back(m.name + " " + m.version + " by " + m.author + "  [" + parts + "]" + (m.enabled ? "" : "  (disabled)"));
+        out.push_back(m.name + " " + m.version + " by " + m.author + "  [" + parts + "]" + (m.enabled ? "" : "  (disabled)") +
+                      (m.missing.empty() ? "" : "  (not loaded: needs " + m.missing + ")"));
     }
     return out;
 }

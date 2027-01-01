@@ -13,6 +13,7 @@ constexpr int StructChildren = 0x38;    // UStruct::Children
 constexpr int StructPropsSize = 0x40;   // UStruct::PropertiesSize
 constexpr int FunctionFlags = 0x88;     // UFunction::FunctionFlags
 constexpr int FunctionParmsSize = 0x90; // uint16
+constexpr int FunctionEventGraph = 0xA0; // UFunction::EventGraphFunction (Blueprint events: the ubergraph they jump into)
 constexpr int FunctionFunc = 0xB0;      // UFunction::Func (native thunk or ProcessInternal)
 constexpr int PropArrayDim = 0x30;      // UProperty::ArrayDim
 constexpr int PropElementSize = 0x34;   // UProperty::ElementSize

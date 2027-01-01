@@ -23,6 +23,9 @@ constexpr Sig kFNameToString{"FName::ToString", "40 53 48 83 EC 20 33 C0 48 8B D
 // UActorComponent::RegisterComponent (reads the owner at +0xA8, then RegisterComponentWithWorld).
 constexpr Sig kRegisterComponent{"RegisterComponent",
                                  "48 89 5C 24 08 57 48 83 EC 20 48 8B 99 A8 00 00 00 48 8B F9 48 85 DB 74 28"};
+// FMemory::Realloc(void*, SIZE_T, uint32 alignment): GMalloc->Realloc.
+constexpr Sig kRealloc{"FMemory::Realloc",
+                       "48 89 5C 24 08 48 89 74 24 10 57 48 83 EC 20 48 8B F1 41 8B D8 48 8B 0D ?? ?? ?? ?? 48 8B FA 48 85 C9 75 0C E8"};
 constexpr Sig kGetNames{"FName::GetNames", "48 83 EC 28 48 8B 05 ?? ?? ?? ?? 48 85 C0 75 50 B9 08 04 00 00"};
 
 uint8_t* Find(const Section& text, const Sig& s) {
@@ -110,6 +113,7 @@ bool Resolve() {
     g.StaticLoadObject = slo;
     g.FNameToString = tos;
     g.RegisterComponent = Find(text, kRegisterComponent);  // optional: only API v5 needs it
+    g.Realloc = Find(text, kRealloc);                      // optional: only API v6 needs it
     if (gn) g.NameTablePtr = reinterpret_cast<FNameTable**>(RipTarget(gn + 4, 3, 7));
     return pe && sfo && sco && slo && tos && gn;
 }

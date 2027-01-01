@@ -15,6 +15,8 @@
 // plain models: House_Country_1). Stairs are found by name ("StairWords" in mesh/actor/component)
 // or, inside a building with "has_stairs", by movement: walking up or down steeply (building floors
 // are flat, so any climb inside one is its stairs; their collision is often a smooth ramp).
+// A mod can add ground the game's own traces must not see: a component named "PL_Ground_<text>"
+// that blocks the Camera channel is found first (PumpkinExpanded's greenhouse floor uses this).
 // The first type whose keyword appears in that text (case-insensitive) is used. A random sound of
 // that type plays, never the same file twice in a row. New ground texts are logged once, so the
 // keyword lists can be tuned; the console command `ground` shows the current one.
@@ -203,25 +205,36 @@ std::string GroundText(PL_Object* ch, bool* hitSomething, float* normalZ = nullp
     if (PL_Object* capsule = pl::ObjField(ch, "CapsuleComponent"))
         if (float* h = pl::Field<float>(capsule, "CapsuleHalfHeight")) half = *h;
 
-    pl::Call t(trace);
-    t.Set<PL_Object*>("WorldContextObject", ch)
-        .Set<pl::Vec3>("Start", p)
-        .Set<pl::Vec3>("End", pl::Vec3{p.x, p.y, p.z - half - 60.0f})
-        .Set<uint8_t>("TraceChannel", 0)  // Visibility
-        .Set<bool>("bTraceComplex", false)
-        .Set<uint8_t>("DrawDebugType", 0)
-        .Set<bool>("bIgnoreSelf", true)
-        .Run(lib);
-    if (!t.Get<bool>("ReturnValue")) return "";
-    *hitSomething = true;
-
     PL_PropertyInfo hitInfo;
     if (pl::Api()->GetPropertyInfo(trace, "OutHit", &hitInfo) != 0) return "";
     const int brkHit = pl::Api()->GetParamOffset(brk, "Hit");
     if (brkHit < 0) return "";
+    // Mods can add walkable ground the game's own traces must not see (their Visibility traces
+    // find crops and plots): a component named "PL_Ground_<text>" that blocks the Camera channel.
+    // Such a ground wins; otherwise the Visibility trace tells what is underfoot.
+    auto run = [&](uint8_t channel, pl::Call& b) {
+        pl::Call t(trace);
+        t.Set<PL_Object*>("WorldContextObject", ch)
+            .Set<pl::Vec3>("Start", p)
+            .Set<pl::Vec3>("End", pl::Vec3{p.x, p.y, p.z - half - 60.0f})
+            .Set<uint8_t>("TraceChannel", channel)
+            .Set<bool>("bTraceComplex", false)
+            .Set<uint8_t>("DrawDebugType", 0)
+            .Set<bool>("bIgnoreSelf", true)
+            .Run(lib);
+        if (!t.Get<bool>("ReturnValue")) return false;
+        memcpy(b.buf + brkHit, t.buf + hitInfo.offset, static_cast<size_t>(hitInfo.elementSize));
+        b.Run(statics);
+        return true;
+    };
     pl::Call b(brk);
-    memcpy(b.buf + brkHit, t.buf + hitInfo.offset, static_cast<size_t>(hitInfo.elementSize));
-    b.Run(statics);
+    bool hit = run(1, b) && NameOf(b.Get<PL_Object*>("HitComponent")).rfind("PL_Ground_", 0) == 0;  // Camera
+    if (!hit) {
+        b = pl::Call(brk);
+        hit = run(0, b);  // Visibility
+    }
+    if (!hit) return "";
+    *hitSomething = true;
     PL_Object* physMat = b.Get<PL_Object*>("PhysMat");
     PL_Object* comp = b.Get<PL_Object*>("HitComponent");
     PL_Object* actor = b.Get<PL_Object*>("HitActor");

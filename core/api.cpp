@@ -4,6 +4,7 @@
 #include <string>
 
 #include "chat.h"
+#include "datatable.h"
 #include "console.h"
 #include "texture.h"
 #include <windows.h>
@@ -128,6 +129,19 @@ int ApiRegisterComponent(PL_Object* comp) {
     return 0;
 }
 
+void* ApiAddDataTableRow(PL_Object* table, const char* rowName) {
+    if (!table || !rowName || !hooks::OnGameThread()) return nullptr;
+    return datatable::AddRow(U(table), rowName);
+}
+int ApiWriteFString(void* fstring, const char* text) {
+    return datatable::WriteFString(fstring, text ? text : "") ? 0 : -1;
+}
+void* ApiArrayAdd(void* tarray, int elementSize, int count) {
+    return hooks::OnGameThread() ? datatable::ArrayAdd(tarray, elementSize, count) : nullptr;
+}
+
+void* ApiGetHookParam(const char* name) { return hooks::HookParam(name); }
+
 const PL_API kApi = {
     sizeof(PL_API), PL_API_VERSION, ApiLog,
     ApiFindObject, ApiGetClass, ApiGetName, ApiGetPathName, ApiObjectCount, ApiObjectAt,
@@ -139,6 +153,7 @@ const PL_API kApi = {
     ApiReplaceTexture, ApiAddConsoleCommand,
     ApiLoadObject,
     ApiConstructObject, ApiRegisterComponent,
+    ApiAddDataTableRow, ApiWriteFString, ApiArrayAdd, ApiGetHookParam,
 };
 }  // namespace
 

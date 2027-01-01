@@ -55,6 +55,7 @@ struct Engine {
     void* RegisterComponent = nullptr;      // UActorComponent::RegisterComponent (optional)
     void* StaticLoadObject = nullptr;
     void* FNameToString = nullptr;
+    void* Realloc = nullptr;                // FMemory::Realloc(ptr, size, alignment) (optional: API v6)
 };
 
 extern Engine g;

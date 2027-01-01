@@ -20,4 +20,9 @@ int AddProcessEventHook(PL_HookFn pre, PL_HookFn post, void* user);
 int AddFunctionHook(const std::string& path, PL_HookFn pre, PL_HookFn post, void* user);
 int AddTick(PL_TickFn fn, void* user);
 bool OnGameThread();
+
+// During a hook callback: the storage of the running function's parameter `name`. For a
+// reference / out parameter that is the caller's variable (found through the frame's out
+// parameter list), otherwise the parameter block. nullptr outside a hook or if absent.
+void* HookParam(const char* name);
 }  // namespace pl::hooks

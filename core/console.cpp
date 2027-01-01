@@ -177,6 +177,16 @@ void AddBuiltins() {
 }
 }  // namespace
 
+bool Execute(const std::string& line) {
+    const std::string name = Lower(line.substr(0, line.find(' ')));
+    {
+        std::lock_guard lock(g_mutex);
+        if (!g_commands.count(name)) return false;
+    }
+    Run(line);
+    return true;
+}
+
 bool AddCommand(const std::string& name, const std::string& help, const std::string& owner, CommandFn fn) {
     std::lock_guard lock(g_mutex);
     const std::string key = Lower(name);
