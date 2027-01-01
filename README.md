@@ -34,10 +34,21 @@ Add `-nomods` after `%command%` in the launch options to start the plain game.
 |---|---|
 | [PumpkinCamera](https://github.com/surgamingoninsulin/PumpkinCamera) | First-person camera (V) |
 | [PumpkinCheats](https://github.com/surgamingoninsulin/PumpkinCheats) | God mode, fly, noclip, speed |
+| [PumpkinExpanded](https://github.com/surgamingoninsulin/PumpkinExpanded) | Year-round farming, cheaper travel, more quests and dates, faster animals, bigger bags |
 | [PumpkinSkills](https://github.com/surgamingoninsulin/PumpkinSkills) | Skill tree: earn XP, unlock crops and recipes |
 | [PumpkinSteps](https://github.com/surgamingoninsulin/PumpkinSteps) | Footstep sounds that match the ground |
 
 [See every mod with the `pumpkinloader-mod` topic →](https://github.com/topics/pumpkinloader-mod)
+
+### Game data tables (`GameData`)
+
+Pumpkin Days has its own data-table modding (`PumpkinOnline\Content\Modding`), but it runs only one profile at a time. With PumpkinLoader, any mod can include a `GameData` folder that is laid out like a profile, for example `GameData\Blueprints\Data_Tables\Farming_Crops_Data.json`:
+
+```json
+{ "Rows": [ { "RowName": "Potato", "CanRegrow": true } ] }
+```
+
+Each time the game starts, PumpkinLoader.exe merges your own selected profile and then the `GameData` of every enabled mod, in `LoadOrder`, into the profile `PumpkinLoader` and selects that profile. Rows with the same `RowName` are combined field by field, so a later mod wins on the fields it sets, and new rows are added. `Mod_Profiles\PumpkinLoader\_made_by_PumpkinLoader.txt` lists what was merged, and the game writes its logs to `Mod_Profiles\PumpkinLoader\Logs`. Starting with `-nomods` selects your own profile again.
 
 ---
 

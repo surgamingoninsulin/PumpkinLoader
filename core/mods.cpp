@@ -18,6 +18,7 @@ namespace {
 struct ModInfo {
     fs::path dir;
     bool hasContent = false;
+    bool hasGameData = false;  // GameData folder: merged into the game's data tables by PumpkinLoader.exe
     std::string name, version, author, dll, lua;
     int loadOrder = 0;
     bool enabled = true;
@@ -52,6 +53,7 @@ bool ReadManifest(const fs::path& dir, ModInfo& out) {
         return false;
     }
     out.hasContent = fs::exists(dir / "content.json");
+    out.hasGameData = fs::is_directory(dir / "GameData");
     return true;
 }
 
@@ -125,7 +127,10 @@ void LoadAll(const std::wstring& loaderDir) {
         if (!m.dll.empty()) LoadCpp(m);
         if (!m.lua.empty()) LoadLua(m, fs::path(loaderDir));
         if (m.hasContent) content::LoadMod(m.name, m.dir.wstring());
-        if (m.dll.empty() && m.lua.empty() && !m.hasContent)
+        if (m.hasGameData)
+            Log("  %s %s by %s: game data tables (GameData, applied when the game started)", m.name.c_str(),
+                m.version.c_str(), m.author.c_str());
+        if (m.dll.empty() && m.lua.empty() && !m.hasContent && !m.hasGameData)
             Log("  %s: no Dll, Lua or content.json - nothing to load", m.name.c_str());
     }
     g_mods = mods;
@@ -139,6 +144,7 @@ std::vector<std::string> Describe() {
         if (!m.dll.empty()) parts += "C++ ";
         if (!m.lua.empty()) parts += "Lua ";
         if (m.hasContent) parts += "content ";
+        if (m.hasGameData) parts += "game-data ";
         out.push_back(m.name + " " + m.version + " by " + m.author + "  [" + parts + "]" + (m.enabled ? "" : "  (disabled)"));
     }
     return out;

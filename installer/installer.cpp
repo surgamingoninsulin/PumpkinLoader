@@ -32,6 +32,7 @@ namespace Gdiplus { using std::min; using std::max; }  // gdiplus.h needs min/ma
 #include <deque>
 #include <filesystem>
 #include <fstream>
+#include <map>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -79,6 +80,8 @@ struct Button {
 struct ModInfo {
     std::wstring folder, name, version, author, desc;
     bool dll = false, lua = false, content = false, enabled = true, noManifest = false;
+    bool gameData = false;  // has a GameData folder (game data tables)
+    int loadOrder = 0;
     // GET MODS (GitHub) rows
     std::wstring repo, branch, loaderVer, gameVer, reason;
     std::wstring instVer;  // version installed now
@@ -919,6 +922,8 @@ static bool InjectDll(HANDLE proc, const std::wstring& dll, std::wstring& err) {
     VirtualFreeEx(proc, mem, 0, MEM_RELEASE);
     return ok;
 }
+static std::wstring ApplyGameData(bool off);
+
 // Returns true if this start is a Steam %command% start (then the game was started here).
 static bool StartGameFromSteam(std::wstring& problem) {
     int argc = 0;
@@ -952,6 +957,7 @@ static bool StartGameFromSteam(std::wstring& problem) {
     std::wstring cwd = game.parent_path().wstring();
     std::wstring dll = (game.parent_path() / L"PumpkinLoader" / L"PumpkinLoader.dll").wstring();
     bool inject = !noMods && !useGiven && fs::exists(dll);
+    const std::wstring dataNote = ApplyGameData(!inject);  // the game reads its data tables when it starts
     STARTUPINFOW si{sizeof(si)};
     PROCESS_INFORMATION pi{};
     if (!CreateProcessW(game.c_str(), cmd.data(), nullptr, nullptr, FALSE, inject ? CREATE_SUSPENDED : 0, nullptr,
@@ -968,6 +974,7 @@ static bool StartGameFromSteam(std::wstring& problem) {
     } else {
         problem = L"PumpkinLoader.dll was not found, so the game started without mods.";
     }
+    if (problem.empty()) problem = dataNote;
     CloseHandle(pi.hThread);
     g_gameProc = pi.hProcess;
     std::thread([] {
@@ -1068,7 +1075,8 @@ static ModInfo ReadMod(const fs::path& dir) {
     ModInfo m;
     m.folder = dir.filename().wstring();
     m.name = m.folder;
-    m.content = fs::exists(dir / L"content.json");
+    m.gameData = fs::is_directory(dir / L"GameData");
+    m.content = fs::exists(dir / L"content.json") || m.gameData;
     std::ifstream f(dir / L"mod.json", std::ios::binary);
     if (!f) { m.noManifest = true; return m; }
     nlohmann::json j = nlohmann::json::parse(f, nullptr, false, true);  // comments allowed, like the loader
@@ -1081,6 +1089,7 @@ static ModInfo ReadMod(const fs::path& dir) {
     m.dll = !str("Dll").empty();
     m.lua = !str("Lua").empty();
     if (j.contains("Enabled") && j["Enabled"].is_boolean()) m.enabled = j["Enabled"].get<bool>();
+    if (j.contains("LoadOrder") && j["LoadOrder"].is_number_integer()) m.loadOrder = j["LoadOrder"].get<int>();
     return m;
 }
 static std::vector<ModInfo> ScanMods(const std::wstring& dir) {
@@ -1091,6 +1100,164 @@ static std::vector<ModInfo> ScanMods(const std::wstring& dir) {
     std::sort(out.begin(), out.end(), [](const ModInfo& a, const ModInfo& b) { return _wcsicmp(a.name.c_str(), b.name.c_str()) < 0; });
     return out;
 }
+// ---- game data tables from mods (GameData folder)
+// Pumpkin Days has its own data-table modding: PumpkinOnline\Content\Modding\Mod_Profiles\<profile>\...
+// with .json files that change rows of the game's tables, and Modding_Settings.txt choosing ONE profile.
+// A mod's GameData folder has the same layout as a profile (e.g. GameData\Blueprints\Data_Tables\X.json).
+// Before the game starts, the profile the player had selected (their own edits) and then every enabled
+// mod's GameData, in load order, are merged into the profile "PumpkinLoader", and that profile is selected.
+// Merging: rows with the same RowName are combined field by field (the later mod wins), new rows are added.
+static const wchar_t* kDataProfile = L"PumpkinLoader";
+
+static std::wstring ModdingDir() { return g_game + L"\\PumpkinOnline\\Content\\Modding"; }
+
+// Reads "Mod_Selector = X" from Modding_Settings.txt ("Default" if missing).
+static std::string ReadSelector(std::vector<std::string>& lines) {
+    lines.clear();
+    std::ifstream f(fs::path(ModdingDir()) / L"Modding_Settings.txt");
+    std::string line, sel = "Default";
+    while (std::getline(f, line)) {
+        if (!line.empty() && line.back() == '\r') line.pop_back();
+        lines.push_back(line);
+        size_t k = line.find("Mod_Selector");
+        size_t eq = line.find('=');
+        if (k != std::string::npos && eq != std::string::npos && line.find('#') != 0) {
+            std::string v = line.substr(eq + 1);
+            v.erase(0, v.find_first_not_of(" \t"));
+            v.erase(v.find_last_not_of(" \t") + 1);
+            if (!v.empty()) sel = v;
+        }
+    }
+    return sel;
+}
+static bool WriteSelector(std::vector<std::string> lines, const std::string& sel) {
+    bool found = false;
+    for (auto& l : lines)
+        if (l.find("Mod_Selector") != std::string::npos && l.find('=') != std::string::npos && l.find('#') != 0) {
+            l = "Mod_Selector = " + sel;
+            found = true;
+        }
+    if (!found) {
+        if (lines.empty()) lines = {"# The mod profile to use", "Mod_Selector = " + sel, "",
+                                    "# Retain previous logs by adding to the end of log files, or start log files from scratch every time?",
+                                    "Retain_Previous_Logs = false"};
+        else lines.insert(lines.begin(), "Mod_Selector = " + sel);
+    }
+    std::string out;
+    for (auto& l : lines) out += l + "\r\n";
+    std::error_code ec;
+    fs::create_directories(ModdingDir(), ec);
+    std::ofstream f(fs::path(ModdingDir()) / L"Modding_Settings.txt", std::ios::binary | std::ios::trunc);
+    f << out;
+    return (bool)f;
+}
+
+using OJson = nlohmann::ordered_json;
+// Adds one table file into the merged set. Returns false if the file is not valid table JSON.
+static bool MergeTable(std::map<std::wstring, std::pair<std::wstring, OJson>>& tables, const fs::path& file,
+                       const std::wstring& rel) {
+    std::ifstream f(file, std::ios::binary);
+    std::string text((std::istreambuf_iterator<char>(f)), {});
+    if (text.size() >= 3 && (uint8_t)text[0] == 0xEF && (uint8_t)text[1] == 0xBB && (uint8_t)text[2] == 0xBF) text.erase(0, 3);
+    OJson j = OJson::parse(text, nullptr, false, true);
+    if (j.is_discarded() || !j.is_object() || !j.contains("Rows") || !j["Rows"].is_array()) return false;
+    std::wstring key = rel;
+    for (auto& c : key) c = (wchar_t)towlower(c);
+    auto it = tables.find(key);
+    if (it == tables.end()) {
+        tables[key] = {rel, std::move(j)};
+        return true;
+    }
+    OJson& into = it->second.second;
+    for (auto& [k, v] : j.items())
+        if (k != "Rows") into[k] = v;
+    OJson& rows = into["Rows"];
+    for (const auto& row : j["Rows"]) {
+        OJson* same = nullptr;
+        if (row.is_object() && row.contains("RowName"))
+            for (auto& r : rows)
+                if (r.is_object() && r.contains("RowName") && r["RowName"] == row["RowName"]) { same = &r; break; }
+        if (!same) { rows.push_back(row); continue; }
+        for (auto& [k, v] : row.items()) (*same)[k] = v;
+    }
+    return true;
+}
+static void AddTablesFrom(std::map<std::wstring, std::pair<std::wstring, OJson>>& tables, const fs::path& root,
+                          std::vector<std::wstring>& bad) {
+    std::error_code ec;
+    for (fs::recursive_directory_iterator it(root, ec), end; !ec && it != end; it.increment(ec)) {
+        const fs::path& p = it->path();
+        if (it->is_directory(ec)) {
+            if (it.depth() == 0 && _wcsicmp(p.filename().c_str(), L"Logs") == 0) it.disable_recursion_pending();
+            continue;
+        }
+        if (_wcsicmp(p.extension().c_str(), L".json") != 0) continue;
+        std::wstring rel = fs::relative(p, root, ec).wstring();
+        if (!MergeTable(tables, p, rel)) bad.push_back(rel);
+    }
+}
+
+// Builds and selects the "PumpkinLoader" profile from the mods' GameData (off = no mods: the player's
+// own profile is selected again). Returns a short note for the status line ("" if nothing to say).
+static std::wstring ApplyGameData(bool off) {
+    if (!IsGameDir(g_game)) return L"";
+    std::vector<std::string> lines;
+    const std::string cur = ReadSelector(lines);
+    const fs::path ours = fs::path(ModdingDir()) / L"Mod_Profiles" / kDataProfile;
+    const fs::path baseFile = ours / L"_selected_before_PumpkinLoader.txt";
+    std::string base = cur;
+    if (_stricmp(cur.c_str(), WideToUtf8(kDataProfile).c_str()) == 0) {
+        std::ifstream bf(baseFile);
+        if (!(bf >> base)) base = "Default";
+    }
+    std::vector<ModInfo> mods;
+    if (!off) {
+        for (auto& m : ScanMods(ModsDir()))
+            if (m.enabled && !m.noManifest && m.gameData) mods.push_back(m);
+        std::sort(mods.begin(), mods.end(), [](const ModInfo& a, const ModInfo& b) {
+            return a.loadOrder != b.loadOrder ? a.loadOrder < b.loadOrder : WideToUtf8(a.name) < WideToUtf8(b.name);
+        });
+    }
+    if (mods.empty()) {  // nothing from mods: give the player their own profile back
+        if (base != cur) WriteSelector(lines, base);
+        return L"";
+    }
+    std::map<std::wstring, std::pair<std::wstring, OJson>> tables;
+    std::vector<std::wstring> bad;
+    fs::path baseDir = fs::path(ModdingDir()) / L"Mod_Profiles" / Utf8ToWide(base);
+    std::string report = "Made by PumpkinLoader.exe when the game starts - do not edit, it is rebuilt every start.\r\n"
+                         "Edit your own profile (" + base + ") or the mods' GameData folders instead.\r\n\r\nLayers, first to last:\r\n";
+    if (fs::is_directory(baseDir)) {
+        AddTablesFrom(tables, baseDir, bad);
+        report += "  profile " + base + "\r\n";
+    }
+    for (auto& m : mods) {
+        AddTablesFrom(tables, fs::path(ModsDir()) / m.folder / L"GameData", bad);
+        report += "  mod " + WideToUtf8(m.name) + " " + WideToUtf8(m.version) + "\r\n";
+    }
+    // rebuild our profile (the game's Logs folder in it is kept)
+    std::error_code ec;
+    fs::create_directories(ours, ec);
+    for (auto& e : fs::directory_iterator(ours, ec))
+        if (_wcsicmp(e.path().filename().c_str(), L"Logs") != 0) fs::remove_all(e.path(), ec);
+    int written = 0;
+    for (auto& [key, t] : tables) {
+        fs::path out = ours / t.first;
+        fs::create_directories(out.parent_path(), ec);
+        std::ofstream f(out, std::ios::binary | std::ios::trunc);
+        f << t.second.dump(2);
+        if (f) { ++written; report += "\r\n" + WideToUtf8(t.first); }
+    }
+    for (auto& b : bad) report += "\r\nSKIPPED (not valid table JSON with a Rows array): " + WideToUtf8(b);
+    { std::ofstream bf(baseFile, std::ios::binary | std::ios::trunc); bf << base; }
+    { std::ofstream rf(ours / L"_made_by_PumpkinLoader.txt", std::ios::binary | std::ios::trunc); rf << report; }
+    WriteSelector(lines, WideToUtf8(kDataProfile));
+    std::wstring note = L"Pumpkin Days is starting with PumpkinLoader (" + std::to_wstring(written) + L" game data table" +
+                        (written == 1 ? L"" : L"s") + L" from " + std::to_wstring(mods.size()) + L" mod" + (mods.size() == 1 ? L"" : L"s") + L")...";
+    if (!bad.empty()) note += L" " + std::to_wstring(bad.size()) + L" file(s) skipped: not valid JSON.";
+    return note;
+}
+
 static std::vector<std::wstring> ConfigFiles(const std::wstring& dir) {
     std::vector<std::wstring> out;
     std::error_code ec;
