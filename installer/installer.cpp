@@ -50,6 +50,8 @@ namespace fs = std::filesystem;
 // ---------------------------------------------------------------- settings
 // "owner/repo" of the GitHub project, e.g. L"someone/PumpkinLoader". Empty = not hosted yet.
 static const wchar_t* kGitHubRepo = L"surgamingoninsulin/PumpkinLoader";
+static const wchar_t* kAuthorGitHub = L"surgamingoninsulin";  // ABOUT ME shows this GitHub profile
+static const wchar_t* kDevDocsUrl = L"";                      // PumpkinLoaderDev website: set it once the site is online
 // GET MODS: GitHub repositories with this topic are listed as PumpkinLoader mods. Each needs a
 // mod.json at its root; "LoaderVersion" (lowest PumpkinLoader it works with) and "GameVersion"
 // decide green (works with this setup) or red.
@@ -61,11 +63,11 @@ static const float kW = 960.f, kH = 640.f;  // layout size in 96-DPI pixels
 
 // ---------------------------------------------------------------- state
 enum class State { NotFound, NotInstalled, UpToDate, Different, NeedsSteam };
-enum class Page { Main, Mods, Console, Edit };
+enum class Page { Main, Mods, Console, Edit, About };
 enum Id {
     NONE, B_INSTALL, B_UNINSTALL, B_MANAGE, B_FOLDER, B_EXIT, B_GITHUB, B_LOG, B_GAMEDIR, B_CLOSE, B_MIN,
     B_TAB_ON, B_TAB_WEB, B_WEB_REFRESH, B_F_WORKS, B_F_NEW, B_F_TYPE, B_PG_PREV, B_PG_NEXT, B_ADDMOD, B_BACK, B_OPEN_MODS, B_LAUNCH, B_CONSOLE, B_SEND, B_CLEAR, B_MAX,
-    B_CFG_SAVE, B_CFG_REVERT, B_CFG_FOLDER, B_CFG_TEXT,
+    B_CFG_SAVE, B_CFG_REVERT, B_CFG_FOLDER, B_CFG_TEXT, B_ABOUT, B_DEVDOCS, B_ABOUT_PROFILE, B_ABOUT_RETRY,
     B_ROW = 1000,  // B_ROW + i = REMOVE button of list row i (GET MODS: INSTALL button of mod i)
     B_SET = 2000,  // B_SET + i = SETTINGS button of installed mod i
     B_FILE = 3000  // B_FILE + k = settings file tab k
@@ -124,6 +126,7 @@ static std::unique_ptr<FontFamily> g_uiFamily;   // Segoe UI for small text
 static std::unique_ptr<Bitmap> g_wood, g_logo;
 constexpr UINT WM_APP_REFRESH = WM_APP + 1;
 constexpr UINT WM_APP_LATEST = WM_APP + 30;  // the GitHub version check finished
+constexpr UINT WM_APP_ABOUT = WM_APP + 31;   // the GitHub profile for ABOUT ME arrived (wParam 1) or failed (0)
 // Sent by the copy Steam starts (LAUNCH GAME) to the window that asked Steam: "I took over, close now".
 static const UINT WM_PL_HANDOVER = RegisterWindowMessageW(L"PumpkinLoader.Handover");
 static const wchar_t* kWndClass = L"PumpkinLoaderInstaller";
@@ -693,6 +696,48 @@ static void CheckGitHub() {
             g_latestVer = ver;
         }
         PostMessageW(g_hwnd, WM_APP_LATEST, 0, 0);
+    }).detach();
+}
+
+// ---- ABOUT ME: the author's public GitHub profile (name, bio, avatar...), asked once per run
+struct AboutInfo {
+    std::wstring name, login, bio, location, blog, url, since;
+    int repos = -1, followers = -1;
+};
+static std::mutex g_aboutMu;
+static AboutInfo g_about;
+static std::string g_avatarData;            // picture bytes from GitHub; made into g_avatar on the UI thread
+static std::unique_ptr<Bitmap> g_avatar;
+static std::atomic<int> g_aboutState{0};     // 0 not asked, 1 asking, 2 have it, 3 failed
+static void FetchAbout() {
+    int st = g_aboutState.load();
+    if (st == 1 || st == 2) return;
+    g_aboutState = 1;
+    std::thread([] {
+        std::string body, img;
+        AboutInfo a;
+        bool ok = false;
+        if (HttpGet(std::wstring(L"https://api.github.com/users/") + kAuthorGitHub, body, nullptr, 1u << 20)) {
+            nlohmann::json j = nlohmann::json::parse(body, nullptr, false);
+            if (j.is_object()) {
+                auto str = [&](const char* k) { return j.contains(k) && j[k].is_string() ? Utf8ToWide(j[k].get<std::string>()) : std::wstring(); };
+                auto num = [&](const char* k) { return j.contains(k) && j[k].is_number_integer() ? j[k].get<int>() : -1; };
+                a.name = str("name"); a.login = str("login"); a.bio = str("bio"); a.location = str("location");
+                a.blog = str("blog"); a.url = str("html_url");
+                a.repos = num("public_repos"); a.followers = num("followers");
+                std::wstring created = str("created_at");
+                if (created.size() >= 4) a.since = created.substr(0, 4);
+                ok = !a.login.empty();
+                std::wstring av = str("avatar_url");
+                if (ok && !av.empty()) HttpGet(av + (av.find(L'?') == std::wstring::npos ? L"?s=256" : L"&s=256"), img, nullptr, 4u << 20);
+            }
+        }
+        {
+            std::lock_guard<std::mutex> l(g_aboutMu);
+            if (ok) { g_about = a; g_avatarData = std::move(img); }
+        }
+        g_aboutState = ok ? 2 : 3;
+        PostMessageW(g_hwnd, WM_APP_ABOUT, ok ? 1 : 0, 0);
     }).detach();
 }
 static bool FetchLatestFromGitHub(Release& rel, std::wstring& why) {
@@ -1663,6 +1708,13 @@ static void LayoutButtons() {
         g_buttons.push_back({B_GITHUB, RectF(60, 598 + DY(), 120, 30), L"GitHub", true});
         g_buttons.push_back({B_LOG, RectF(186, 598 + DY(), 120, 30), L"Open Log", true});
         g_buttons.push_back({B_GAMEDIR, RectF(312, 598 + DY(), 140, 30), L"Game Folder", true});
+        g_buttons.push_back({B_ABOUT, RectF(458, 598 + DY(), 120, 30), L"About Me", true});
+        g_buttons.push_back({B_DEVDOCS, RectF(584, 598 + DY(), 120, 30), L"Dev Docs", true});
+    } else if (g_page == Page::About) {
+        g_buttons.push_back({B_BACK, RectF(60, 598 + DY(), 120, 30), L"< Back", true});
+        g_buttons.push_back({B_ABOUT_PROFILE, RectF(186, 598 + DY(), 150, 30), L"GitHub Profile", true});
+        g_buttons.push_back({B_DEVDOCS, RectF(342, 598 + DY(), 120, 30), L"Dev Docs", true});
+        if (g_aboutState == 3) g_buttons.push_back({B_ABOUT_RETRY, RectF(468, 598 + DY(), 100, 30), L"Retry", true});
     } else if (g_page == Page::Console) {
         g_buttons.push_back({B_SEND, RectF(InputRect().GetRight() + 10, InputRect().Y, 900 - InputRect().GetRight() - 10, InputRect().Height), L"SEND", false});
         g_buttons.push_back({B_BACK, RectF(60, 598 + DY(), 120, 30), L"< Back", true});
@@ -1723,7 +1775,7 @@ static void LayoutButtons() {
     g_buttons.push_back({B_CLOSE, RectF(916 + g_ox, 12, 30, 30), L"X", true});
 }
 static bool Enabled(int id) {
-    if (g_busy) return id == B_EXIT || id == B_CLOSE || id == B_MIN || id == B_MAX || id == B_GITHUB;
+    if (g_busy) return id == B_EXIT || id == B_CLOSE || id == B_MIN || id == B_MAX || id == B_GITHUB || id == B_DEVDOCS;
     bool game = IsGameDir(g_game);
     switch (id) {
     case B_INSTALL: return g_state != State::NotFound;
@@ -2076,6 +2128,105 @@ static void DrawEditPage(Graphics& g) {
          g_uiFamily.get(), 12.f, RectF(60, 510 + DY(), 840, 20), Color(255, 255, 246, 226), Color(170, 70, 35, 20), 2.5f);
 }
 
+// ABOUT ME: the author's GitHub profile on a cream card, avatar in a green ring
+static void DrawAboutPage(Graphics& g) {
+    const Color cream(255, 255, 246, 226), ink(255, 92, 44, 34), muted(255, 140, 96, 76), green(255, 116, 178, 62);
+    Text(g, L"ABOUT ME", g_family, 44.f, RectF(0, 14, kW, 58), cream, ink, 6.f);
+    const float top = 92 + DY() / 2;
+    RectF card(110, top, 740, 440);
+    Panel(g, card, 16.f, 250);
+    AboutInfo a;
+    {
+        std::lock_guard<std::mutex> l(g_aboutMu);
+        a = g_about;
+    }
+    int st = g_aboutState.load();
+    // avatar
+    RectF av(150, top + 40, 200, 200);
+    {
+        RectF sh = av;
+        sh.Offset(0, 5);
+        sh.Inflate(8, 8);
+        SolidBrush sb(Color(70, 30, 15, 5));
+        g.FillEllipse(&sb, sh);
+        RectF ring = av;
+        ring.Inflate(8, 8);
+        SolidBrush gb(green);
+        g.FillEllipse(&gb, ring);
+        GraphicsPath circle;
+        circle.AddEllipse(av);
+        if (g_avatar) {
+            g.SetClip(&circle);
+            g.DrawImage(g_avatar.get(), av);
+            g.ResetClip();
+        } else {
+            SolidBrush cb(Color(255, 246, 214, 178));
+            g.FillPath(&cb, &circle);
+            std::wstring ini = a.login.empty() ? L"?" : std::wstring(1, (wchar_t)towupper(a.login[0]));
+            Text(g, st == 1 || st == 0 ? L"..." : ini, g_family, 80.f, av, Color(255, 200, 140, 90));
+        }
+        Pen inner(Color(255, 72, 120, 40), 2.f);
+        g.DrawEllipse(&inner, av);
+    }
+    const float x = 400, w = card.GetRight() - 36 - x;
+    if (st != 2) {
+        Text(g, st == 3 ? L"GitHub could not be reached." : L"Loading the profile from GitHub...", g_family, 28.f,
+             RectF(x, top + 90, w, 44), ink, Color(0, 0, 0, 0), 0, StringAlignmentNear);
+        if (st == 3)
+            Text(g, L"Check the internet connection and press Retry.", g_uiFamily.get(), 17.f, RectF(x, top + 136, w, 28), muted,
+                 Color(0, 0, 0, 0), 0, StringAlignmentNear);
+        return;
+    }
+    Text(g, a.name.empty() ? a.login : a.name, g_family, 40.f, RectF(x, top + 38, w, 52), ink, Color(0, 0, 0, 0), 0, StringAlignmentNear);
+    Text(g, L"@" + a.login, g_uiFamily.get(), 18.f, RectF(x, top + 88, w, 26), muted, Color(0, 0, 0, 0), 0, StringAlignmentNear);
+    float y = top + 122;
+    g.SetTextRenderingHint(TextRenderingHintClearTypeGridFit);
+    if (!a.bio.empty()) {
+        Font f(g_uiFamily.get(), 16.f, FontStyleRegular, UnitPixel);
+        StringFormat sf;
+        sf.SetTrimming(StringTrimmingEllipsisWord);
+        RectF box(x, y, w, 70);
+        SolidBrush b(ink);
+        g.DrawString(a.bio.c_str(), -1, &f, box, &sf, &b);
+        y += 76;
+    }
+    Font fValue(g_uiFamily.get(), 15.f, FontStyleRegular, UnitPixel);
+    Font bold(g_uiFamily.get(), 15.f, FontStyleBold, UnitPixel);
+    SolidBrush inkB(ink), mutedB(muted);
+    auto line = [&](const wchar_t* label, const std::wstring& v) {
+        if (v.empty()) return;
+        g.DrawString(label, -1, &bold, PointF(x, y), &mutedB);
+        g.DrawString(v.c_str(), -1, &fValue, PointF(x + 80, y), &inkB);
+        y += 26;
+    };
+    line(L"Location", a.location);
+    line(L"Website", a.blog);
+    line(L"GitHub", a.url);
+    g.SetTextRenderingHint(TextRenderingHintAntiAlias);
+    // stat pills
+    float px = x, py = y + 14;
+    auto pill = [&](const std::wstring& s) {
+        RectF r(px, py, 0, 32);
+        RectF m;
+        Font pf(g_family, 17.f, FontStyleRegular, UnitPixel);
+        g.MeasureString(s.c_str(), -1, &pf, PointF(0, 0), &m);
+        r.Width = m.Width + 28;
+        GraphicsPath pp;
+        RoundRect(pp, r, 16);
+        SolidBrush pb(Color(255, 92, 150, 60));
+        g.FillPath(&pb, &pp);
+        Text(g, s, g_family, 17.f, r, Color(255, 255, 255, 255));
+        px += r.Width + 10;
+    };
+    if (a.repos >= 0) pill(std::to_wstring(a.repos) + (a.repos == 1 ? L" repository" : L" repositories"));
+    if (a.followers > 0) pill(std::to_wstring(a.followers) + (a.followers == 1 ? L" follower" : L" followers"));
+    if (!a.since.empty()) pill(L"On GitHub since " + a.since);
+    // what they made
+    Text(g, L"Made PumpkinLoader and the Pumpkin* mods for Pumpkin Days.", g_uiFamily.get(), 17.f,
+         RectF(card.X + 40, card.GetBottom() - 96, card.Width - 80, 28), ink);
+    Text(g, L"Want to make your own mod? Press Dev Docs.", g_uiFamily.get(), 16.f,
+         RectF(card.X + 40, card.GetBottom() - 64, card.Width - 80, 26), muted);
+}
 static void DrawConsolePage(Graphics& g) {
     Text(g, L"CONSOLE", g_family, 44.f, RectF(0, 14, kW, 58), Color(255, 255, 246, 226), Color(255, 92, 44, 34), 6.f);
     {  // connection pill
@@ -2232,6 +2383,8 @@ static void Paint(HDC hdc) {
         DrawModsPage(g);
     } else if (g_page == Page::Edit) {
         DrawEditPage(g);
+    } else if (g_page == Page::About) {
+        DrawAboutPage(g);
     } else {
         DrawConsolePage(g);
     }
@@ -2270,9 +2423,7 @@ static void Paint(HDC hdc) {
 }
 
 // ---------------------------------------------------------------- resources -> images / font
-static std::unique_ptr<Bitmap> LoadImageRes(int id) {
-    const uint8_t* d; DWORD n;
-    if (!Resource(id, d, n)) return nullptr;
+static std::unique_ptr<Bitmap> ImageFromMemory(const uint8_t* d, DWORD n) {
     IStream* s = SHCreateMemStream(d, n);
     if (!s) return nullptr;
     std::unique_ptr<Bitmap> src(Bitmap::FromStream(s));
@@ -2285,6 +2436,11 @@ static std::unique_ptr<Bitmap> LoadImageRes(int id) {
     src.reset();
     s->Release();
     return copy;
+}
+static std::unique_ptr<Bitmap> LoadImageRes(int id) {
+    const uint8_t* d; DWORD n;
+    if (!Resource(id, d, n)) return nullptr;
+    return ImageFromMemory(d, n);
 }
 static void LoadFonts() {
     g_fonts = std::make_unique<PrivateFontCollection>();
@@ -2357,6 +2513,10 @@ static void GoPage(Page p) {
     ShowWindow(g_edit, p == Page::Console ? SW_SHOW : SW_HIDE);
     g_form.Show(p == Page::Edit);
     UpdateSearchBox();
+    if (p == Page::About) {
+        FetchAbout();
+        SetStatus(g_aboutState == 3 ? L"GitHub could not be reached." : L"About the maker of PumpkinLoader.");
+    }
     if (p == Page::Edit) {
         CfgLoad();
         CfgSetLocked(GameRunning());
@@ -2492,6 +2652,13 @@ static void Click(int id) {
         else SetStatus(L"There is no GitHub page yet. It will be added when PumpkinLoader is released.");
         break;
     case B_LOG: Open(LoaderDir() + L"\\PumpkinLoader.log"); break;
+    case B_ABOUT: GoPage(Page::About); break;
+    case B_ABOUT_RETRY: FetchAbout(); break;
+    case B_ABOUT_PROFILE: Open(std::wstring(L"https://github.com/") + kAuthorGitHub); break;
+    case B_DEVDOCS:
+        if (kDevDocsUrl[0]) Open(kDevDocsUrl);
+        else SetStatus(L"The PumpkinLoaderDev website is not online yet. It opens here once it is.");
+        break;
     case B_GAMEDIR: Open(Bin()); break;
     case B_MIN: ShowWindow(g_hwnd, SW_MINIMIZE); break;
     case B_MAX: ShowWindow(g_hwnd, IsZoomed(g_hwnd) ? SW_RESTORE : SW_MAXIMIZE); break;
@@ -2637,6 +2804,18 @@ static LRESULT CALLBACK WndProc(HWND h, UINT m, WPARAM wp, LPARAM lp) {
         SetStatus(L"Pumpkin Days closed.");
         SetTimer(h, 2, 1500, nullptr);  // close too, so Steam sees the game as stopped
         return 0;
+    case WM_APP_ABOUT:
+        if (wp) {
+            std::string data;
+            {
+                std::lock_guard<std::mutex> l(g_aboutMu);
+                data.swap(g_avatarData);
+            }
+            if (!data.empty()) g_avatar = ImageFromMemory((const uint8_t*)data.data(), (DWORD)data.size());
+        }
+        if (g_page == Page::About) SetStatus(wp ? L"About the maker of PumpkinLoader." : L"GitHub could not be reached.");
+        InvalidateRect(h, nullptr, FALSE);
+        return 0;
     case WM_APP_LATEST:
         if (!g_busy && IsGameDir(g_game)) {
             g_state = Detect();
@@ -2706,6 +2885,7 @@ static void Cleanup(ULONG_PTR token) {
     DeleteObject(g_editBrush);
     g_wood.reset();
     g_logo.reset();
+    g_avatar.reset();
     g_uiFamily.reset();
     g_fonts.reset();
     GdiplusShutdown(token);
