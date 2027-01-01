@@ -2203,24 +2203,37 @@ static void DrawAboutPage(Graphics& g) {
     line(L"Website", a.blog);
     line(L"GitHub", a.url);
     g.SetTextRenderingHint(TextRenderingHintAntiAlias);
-    // stat pills
-    float px = x, py = y + 14;
-    auto pill = [&](const std::wstring& s) {
-        RectF r(px, py, 0, 32);
-        RectF m;
-        Font pf(g_family, 17.f, FontStyleRegular, UnitPixel);
-        g.MeasureString(s.c_str(), -1, &pf, PointF(0, 0), &m);
-        r.Width = m.Width + 28;
+    // stat pills: measured first, then centred across the card under the avatar (never past its border)
+    std::vector<std::wstring> pills;
+    if (a.repos >= 0) pills.push_back(std::to_wstring(a.repos) + (a.repos == 1 ? L" repository" : L" repositories"));
+    if (a.followers > 0) pills.push_back(std::to_wstring(a.followers) + (a.followers == 1 ? L" follower" : L" followers"));
+    if (!a.since.empty()) pills.push_back(L"On GitHub since " + a.since);
+    const float maxRow = card.Width - 80, gap = 12;
+    float fs = 17.f, total = 0;
+    std::vector<float> widths;
+    for (int tries = 0; tries < 6; ++tries, fs -= 1.5f) {
+        Font pf(g_family, fs, FontStyleRegular, UnitPixel);
+        widths.clear();
+        total = 0;
+        for (auto& t : pills) {
+            RectF m;
+            g.MeasureString(t.c_str(), -1, &pf, PointF(0, 0), &m);
+            widths.push_back(m.Width + 28);
+            total += m.Width + 28;
+        }
+        total += gap * (pills.empty() ? 0 : pills.size() - 1);
+        if (total <= maxRow) break;
+    }
+    float px = card.X + (card.Width - total) / 2, py = (std::max)(y + 12, top + 266);
+    for (size_t i = 0; i < pills.size(); ++i) {
+        RectF r(px, py, widths[i], 32);
         GraphicsPath pp;
         RoundRect(pp, r, 16);
         SolidBrush pb(Color(255, 92, 150, 60));
         g.FillPath(&pb, &pp);
-        Text(g, s, g_family, 17.f, r, Color(255, 255, 255, 255));
-        px += r.Width + 10;
-    };
-    if (a.repos >= 0) pill(std::to_wstring(a.repos) + (a.repos == 1 ? L" repository" : L" repositories"));
-    if (a.followers > 0) pill(std::to_wstring(a.followers) + (a.followers == 1 ? L" follower" : L" followers"));
-    if (!a.since.empty()) pill(L"On GitHub since " + a.since);
+        Text(g, pills[i], g_family, fs, r, Color(255, 255, 255, 255));
+        px += widths[i] + gap;
+    }
     // what they made
     Text(g, L"Made PumpkinLoader and the Pumpkin* mods for Pumpkin Days.", g_uiFamily.get(), 17.f,
          RectF(card.X + 40, card.GetBottom() - 96, card.Width - 80, 28), ink);
