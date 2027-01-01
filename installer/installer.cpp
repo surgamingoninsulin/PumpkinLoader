@@ -120,6 +120,7 @@ static FontFamily* g_family = nullptr;           // Lilita One (built in)
 static std::unique_ptr<FontFamily> g_uiFamily;   // Segoe UI for small text
 static std::unique_ptr<Bitmap> g_wood, g_logo;
 constexpr UINT WM_APP_REFRESH = WM_APP + 1;
+constexpr UINT WM_APP_LATEST = WM_APP + 30;  // the GitHub version check finished
 
 // mod list geometry
 static float g_lh = 640.f, g_ox = 0.f;  // layout height (grows with the window) and x offset (centring)
@@ -558,6 +559,19 @@ static bool SetSteamOption(bool install) {
     return ok;
 }
 
+// Newest PumpkinLoader on GitHub, filled in by CheckGitHub() at startup ("" until known or if offline).
+static std::mutex g_latestMu;
+static std::wstring g_latestVer;
+static std::wstring LatestOnGitHub() {
+    std::lock_guard<std::mutex> l(g_latestMu);
+    return g_latestVer;
+}
+// The newest version we know of: this program's own, or a newer release on GitHub.
+static std::wstring NewestKnown() {
+    std::wstring web = LatestOnGitHub();
+    return !web.empty() && VerCmp(web, PL_VERSION_W) > 0 ? web : std::wstring(PL_VERSION_W);
+}
+
 // "0.7.3" from a program's version info, or "" if it has none.
 static std::wstring FileVersion(const std::wstring& path) {
     DWORD h = 0, n = GetFileVersionInfoSizeW(path.c_str(), &h);
@@ -581,9 +595,9 @@ static State Detect() {
     g_installedVer = FileVersion(ExePath());
     bool same;
     if (!g_installedVer.empty()) {
-        same = VerCmp(g_installedVer, PL_VERSION_W) >= 0;  // this version, or a newer one from GitHub
+        same = VerCmp(g_installedVer, NewestKnown()) >= 0;  // older than this program or GitHub's latest = UPDATE
     } else {  // no version info (very old): compare the files
-        same = SameAsSelf(ExePath());
+        same = VerCmp(NewestKnown(), PL_VERSION_W) <= 0 && SameAsSelf(ExePath());
         for (auto& p : kFiles) same = same && SameAsResource(Bin() + L"\\" + p.rel, p.id);
     }
     if (!same) return State::Different;
@@ -638,7 +652,8 @@ struct Release {
         if (!file.empty()) DeleteFileW(file.c_str());
     }
 };
-static bool FetchLatestFromGitHub(Release& rel, std::wstring& why) {
+// Asks GitHub for the latest release: its version and the download link of its .exe.
+static bool LatestRelease(std::wstring& ver, std::wstring& url, std::wstring& why) {
     if (!kGitHubRepo[0]) { why = L"no GitHub project set"; return false; }
     std::string body;
     DWORD st = 0;
@@ -649,9 +664,9 @@ static bool FetchLatestFromGitHub(Release& rel, std::wstring& why) {
     }
     nlohmann::json j = nlohmann::json::parse(body, nullptr, false);
     if (!j.is_object()) { why = L"GitHub sent an answer PumpkinLoader does not understand"; return false; }
-    std::wstring ver = Utf8ToWide(j.value("tag_name", ""));
+    ver = Utf8ToWide(j.value("tag_name", ""));
     if (!ver.empty() && (ver[0] == L'v' || ver[0] == L'V')) ver.erase(0, 1);
-    std::wstring url;
+    url.clear();
     if (j.contains("assets") && j["assets"].is_array())
         for (const auto& a : j["assets"]) {
             std::string n = LowerA(a.value("name", ""));
@@ -661,6 +676,26 @@ static bool FetchLatestFromGitHub(Release& rel, std::wstring& why) {
             }
         }
     if (ver.empty() || url.empty()) { why = L"the latest release has no PumpkinLoader .exe"; return false; }
+    return true;
+}
+// Background check at startup, so the main page can show UPDATE when GitHub has a newer loader.
+static void CheckGitHub() {
+    std::thread([] {
+        std::wstring ver, url, why;
+        if (LatestRelease(ver, url, why)) {
+            std::lock_guard<std::mutex> l(g_latestMu);
+            g_latestVer = ver;
+        }
+        PostMessageW(g_hwnd, WM_APP_LATEST, 0, 0);
+    }).detach();
+}
+static bool FetchLatestFromGitHub(Release& rel, std::wstring& why) {
+    std::wstring ver, url;
+    if (!LatestRelease(ver, url, why)) return false;
+    {
+        std::lock_guard<std::mutex> l(g_latestMu);
+        g_latestVer = ver;
+    }
     if (VerCmp(ver, PL_VERSION_W) < 0) { why = L"this program is newer than the latest release (" + ver + L")"; return false; }
     SetStatus(L"Downloading PumpkinLoader " + ver + L" from GitHub...");
     std::string data;
@@ -779,12 +814,17 @@ static void RunTask(void (*fn)()) {
 static void DescribeState() {
     switch (g_state) {
     case State::NotFound:     SetStatus(L"Pumpkin Days was not found. Press CHANGE FOLDER and pick it."); break;
-    case State::NotInstalled: SetStatus(L"Pumpkin Days found. PumpkinLoader is not installed yet."); break;
+    case State::NotInstalled: SetStatus(L"Pumpkin Days found. PumpkinLoader " + NewestKnown() + L" is not installed yet."); break;
     case State::UpToDate:
         SetStatus(L"PumpkinLoader " + (g_installedVer.empty() ? std::wstring(PL_VERSION_W) : g_installedVer) +
-                  L" is installed and Steam starts it. Have fun!");
+                  L" is installed (the newest) and Steam starts it. Have fun!");
         break;
-    case State::Different:    SetStatus(L"An older or different PumpkinLoader is installed. Press UPDATE."); break;
+    case State::Different:
+        if (!g_installedVer.empty() && VerCmp(g_installedVer, NewestKnown()) < 0)
+            SetStatus(L"PumpkinLoader " + NewestKnown() + L" is out (you have " + g_installedVer + L"). Press UPDATE.");
+        else
+            SetStatus(L"An older or different PumpkinLoader is installed. Press UPDATE.");
+        break;
     case State::NeedsSteam:   SetStatus(L"Installed, but Steam's launch option is missing. Press FIX STEAM."); break;
     }
 }
@@ -2035,8 +2075,22 @@ static void Paint(HDC hdc) {
     std::wstring where = IsGameDir(g_game) ? L"Game: " + g_game : L"Game: not found";
     Text(g, where, g_uiFamily.get(), 12.f, RectF(76, 570 + DY(), 808, 18), Color(255, 120, 80, 60), Color(0, 0, 0, 0), 0,
          StringAlignmentNear);
-    Text(g, L"Fan-made, not affiliated with the Pumpkin Days developers.", g_uiFamily.get(), 11.5f,
-         RectF(560, 598 + DY(), 340, 30), Color(220, 255, 240, 220), Color(120, 50, 25, 15), 2.f, StringAlignmentFar);
+    {  // disclaimer: only in the space right of the bottom buttons, never behind one
+        float left = 60;
+        for (const auto& b : g_buttons)
+            if (b.r.Y >= 590 + DY()) left = (std::max)(left, b.r.X + b.r.Width);
+        float w = 900 - (left + 12);
+        Color fill(220, 255, 240, 220), edge(120, 50, 25, 15);
+        if (w >= 340)
+            Text(g, L"Fan-made, not affiliated with the Pumpkin Days developers.", g_uiFamily.get(), 11.5f,
+                 RectF(900 - w, 598 + DY(), w, 30), fill, edge, 2.f, StringAlignmentFar);
+        else if (w >= 180) {
+            Text(g, L"Fan-made, not affiliated with", g_uiFamily.get(), 10.5f, RectF(900 - w, 598 + DY(), w, 15), fill, edge, 2.f,
+                 StringAlignmentFar);
+            Text(g, L"the Pumpkin Days developers.", g_uiFamily.get(), 10.5f, RectF(900 - w, 613 + DY(), w, 15), fill, edge, 2.f,
+                 StringAlignmentFar);
+        }
+    }
 
     Graphics out(hdc);
     out.DrawImage(&buf, 0, 0);
@@ -2410,6 +2464,13 @@ static LRESULT CALLBACK WndProc(HWND h, UINT m, WPARAM wp, LPARAM lp) {
         SetStatus(L"Pumpkin Days closed.");
         SetTimer(h, 2, 1500, nullptr);  // close too, so Steam sees the game as stopped
         return 0;
+    case WM_APP_LATEST:
+        if (!g_busy && IsGameDir(g_game)) {
+            g_state = Detect();
+            if (g_page == Page::Main) DescribeState();
+        }
+        InvalidateRect(h, nullptr, FALSE);
+        return 0;
     case WM_APP_REFRESH:
         if (g_gotoConsole.exchange(false) && g_page != Page::Console) GoPage(Page::Console);
         if (g_rescan.exchange(false)) {
@@ -2572,6 +2633,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int show) {
     if ((startMods || !g_addPath.empty()) && IsGameDir(g_game)) GoPage(Page::Mods);
     else DescribeState();
     if (!g_addPath.empty() && IsGameDir(g_game)) RunTask(DoAddMod);  // PumpkinLoader.exe /addmod "<mod.zip>"
+    CheckGitHub();
     SetTimer(g_hwnd, 1, 120, nullptr);
     ShowWindow(g_hwnd, show);
     UpdateWindow(g_hwnd);
